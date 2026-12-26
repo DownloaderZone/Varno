@@ -1,10 +1,24 @@
-These are people who made lots of contributions:
+aria2c v3 — Rust implementation
+================================
+
+Downloader Zone (https://github.com/DownloaderZone)
+    Maintainer of this fork and author of the v3 Rust rewrite.
+    https://github.com/DownloaderZone/aria2
+
+Original aria2 project
+======================
+
+The Rust implementation draws on the original project's design, command-line
+interface, RPC methods, progress file formats and test fixtures.
+https://github.com/aria2/aria2
+
+Principal contributors to the original project:
 
 Tatsuhiro Tsujikawa <tatsuhiro.t at gmail dot com>
 Ross Smith II <aria2spam at netebb dot com> (Windows port)
 Nils Maier <maierman at web dot Germany>
 
-The aria2 contributor's list extracted from commit logs [1]:
+Historical contributors listed in the original aria2 commit logs [1]:
 
 103yiran
 Alexander Amanuel
