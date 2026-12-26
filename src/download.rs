@@ -1,0 +1,594 @@
+use crate::{
+    control::{sidecar, Control},
+    exit_code, failure,
+    manager::{Entry, Manager},
+    network::{Client, Metadata, Request},
+};
+use anyhow::{ensure, Context, Result};
+use fs2::FileExt;
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Read, Write},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    thread,
+    time::Duration,
+};
+use url::Url;
+
+fn probe(entry: &Entry, easy: &mut Client) -> Result<(usize, Metadata)> {
+    let job = &entry.job;
+    let mut last = None;
+    for (i, url) in job.sources.iter().enumerate() {
+        if entry.cancelled() {
+            return Err(failure(7, "interrupted"));
+        }
+        let head = Request {
+            opts: &job.options,
+            url,
+            head: true,
+            span: None,
+            total: None,
+            etag: None,
+            limit: 0,
+        };
+        match head.perform(easy, || entry.cancelled(), |_| Ok(())) {
+            Ok(meta) => {
+                if let (Some(expected), Some(actual)) = (job.size, meta.size) {
+                    if expected != actual {
+                        last = Some(failure(32, "remote length differs from Metalink"));
+                        continue;
+                    }
+                }
+                return Ok((i, meta));
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    if let Some(e) = last {
+        if job.options.dry_run || matches!(exit_code(&e), 3 | 32) {
+            return Err(e);
+        }
+    }
+    // A GET may still be supported when a server rejects HEAD.
+    Ok((0, Metadata::default()))
+}
+
+fn numbered(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".{index}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
+}
+
+fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
+    let opt = &entry.job.options;
+    fs::create_dir_all(&opt.dir)?;
+    let root = opt.dir.canonicalize()?;
+    let parent = path.parent().context("missing directory")?;
+    let mut current = root.clone();
+    for part in parent.strip_prefix(&opt.dir)?.components() {
+        current.push(part);
+        if !current.exists() {
+            fs::create_dir(&current)?;
+        }
+        ensure!(
+            current.canonicalize()?.starts_with(&root),
+            "destination outside output directory"
+        );
+    }
+    for n in 0..=9999 {
+        let dest = if n == 0 {
+            path.to_owned()
+        } else {
+            numbered(path, n)
+        };
+        let ctrl = sidecar(&dest);
+        ensure!(
+            !dest.is_symlink() && !ctrl.is_symlink(),
+            "refusing symlink destination"
+        );
+        let verify = opt.check_integrity
+            && (entry.job.integrity.whole.is_some() || entry.job.integrity.pieces.is_some());
+        let resume =
+            n == 0 && (opt.resume || ctrl.exists() || verify || entry.completed.load(Relaxed) > 0);
+        if n != 0 && ctrl.exists() {
+            continue;
+        }
+        let mut open = OpenOptions::new();
+        open.read(true).write(true);
+        if resume || (n == 0 && opt.allow_overwrite) {
+            open.create(true);
+        } else {
+            open.create_new(true);
+        }
+        match open.open(&dest) {
+            Ok(file) => {
+                file.try_lock_exclusive()
+                    .map_err(|_| failure(11, "destination in use"))?;
+                ensure!(file.metadata()?.is_file(), "expected a regular file");
+                return Ok((dest, file, resume));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && opt.auto_file_renaming => {
+                continue
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(failure(13, "file already exists"))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(failure(14, "no unused output name"))
+}
+
+struct At<'a> {
+    file: &'a File,
+    pos: u64,
+}
+
+// Rebuild progress from the on-disk bytes instead of trusting file length
+// when a manifest supplies independent piece hashes.
+fn check_existing(entry: &Entry, path: &Path, control: &mut Control) -> Result<()> {
+    let mut data = File::open(path)?;
+    let existing = data.metadata()?.len();
+    control.reset();
+    if let Some((width, hashes)) = &entry.job.integrity.pieces {
+        ensure!(
+            *width == control.width && hashes.len() as u64 == control.count(),
+            "piece list does not match the file"
+        );
+        for (i, hash) in hashes.iter().enumerate() {
+            if control.offset(i as u64 + 1) > existing {
+                break;
+            }
+            if hash.matches(&mut Read::by_ref(&mut data).take(*width), &|| {
+                entry.cancelled()
+            })? {
+                control.mark(i as u64);
+            }
+        }
+    } else if let Some(hash) = &entry.job.integrity.whole {
+        if existing == control.total && hash.matches(&mut data, &|| entry.cancelled())? {
+            for i in 0..control.count() {
+                control.mark(i);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Write for At<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Lanes own disjoint byte ranges. Positional writes avoid a shared
+        // cursor and allow the filesystem to schedule concurrent writes.
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(self.file, data, self.pos)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(self.file, data, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Transfer<'a> {
+    manager: &'a Manager,
+    entry: &'a Entry,
+    file: File,
+    control: Mutex<Control>,
+    sidecar: PathBuf,
+    total: Option<u64>,
+    width: u64,
+    prefix: u64,
+    primary: usize,
+    meta: Metadata,
+    sources: Vec<Url>,
+    lanes: usize,
+    interrupted: AtomicBool,
+}
+
+impl Transfer<'_> {
+    fn cancelled(&self) -> bool {
+        self.interrupted.load(Relaxed) || self.entry.cancelled()
+    }
+
+    fn checkpoint(&self, force: bool) -> Result<()> {
+        if self.total.is_some() {
+            let mut c = self.control.lock();
+            if force || c.due(self.entry.job.options.auto_save_interval) {
+                c.save(&self.sidecar, &self.file)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn request(&self, easy: &mut Client, source: usize, span: Option<Range<u64>>) -> Result<()> {
+        let job = &self.entry.job;
+        let opts = &job.options;
+        let url = &self.sources[source];
+        let connection = self.entry.connect(url);
+        let mut pos = span.as_ref().map_or(0, |s| s.start);
+        let end = span.as_ref().map(|s| s.end).or(self.total);
+        let capacity = (opts.disk_cache / self.lanes as u64).min(128 * 1024) as usize;
+        let mut sink = BufWriter::with_capacity(
+            capacity,
+            At {
+                file: &self.file,
+                pos,
+            },
+        );
+        let req = Request {
+            opts,
+            url,
+            head: false,
+            span,
+            total: self.total,
+            etag: if source == self.primary {
+                self.meta.etag.as_deref()
+            } else {
+                None
+            },
+            limit: opts.max_download_limit.div_ceil(self.lanes as u64),
+        };
+        let mut pending = 0;
+        let result = req.perform(
+            easy,
+            || self.cancelled(),
+            |mut data| {
+                if let Some(end) = end {
+                    ensure!(
+                        data.len() as u64 <= end - pos,
+                        "response longer than requested"
+                    );
+                }
+                self.manager.throttle(self.entry, data.len())?;
+                connection.1.bytes.fetch_add(data.len() as u64, Relaxed);
+                self.entry.transferred.fetch_add(data.len() as u64, Relaxed);
+                while !data.is_empty() {
+                    let n = (self.width - pos % self.width).min(data.len() as u64) as usize;
+                    sink.write_all(&data[..n])?;
+                    pos += n as u64;
+                    pending += n as u64;
+                    self.entry.completed.fetch_add(n as u64, Relaxed);
+                    data = &data[n..];
+                    if self.total.is_some()
+                        && (pos.is_multiple_of(self.width) || Some(pos) == self.total)
+                    {
+                        sink.flush()?;
+                        self.control.lock().mark((pos - 1) / self.width);
+                        pending = 0;
+                        self.checkpoint(false)?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = result {
+            self.entry.completed.fetch_sub(pending, Relaxed);
+            return Err(e);
+        }
+        sink.flush()?;
+        if let Some(end) = end {
+            if pos != end {
+                self.entry.completed.fetch_sub(pending, Relaxed);
+                return Err(failure(6, "short response"));
+            }
+        } else {
+            self.file.set_len(pos)?;
+            self.entry.total.store(pos, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn lane(
+        &self,
+        easy: &mut Client,
+        lane: usize,
+        sources: &[usize],
+        pieces: Range<u64>,
+        ranges: bool,
+    ) -> Result<()> {
+        let opts = &self.entry.job.options;
+        let mut start = pieces.start;
+        let mut attempts = 0;
+        loop {
+            if self.cancelled() {
+                return Err(failure(7, "interrupted"));
+            }
+            let span = if ranges {
+                let control = self.control.lock();
+                while start < pieces.end && control.has(start) {
+                    start += 1;
+                }
+                if start == pieces.end {
+                    return Ok(());
+                }
+                let mut end = start + 1;
+                while end < pieces.end && !control.has(end) {
+                    end += 1;
+                }
+                Some(control.offset(start).max(self.prefix)..control.offset(end))
+            } else {
+                self.control.lock().reset();
+                self.entry.completed.store(0, Relaxed);
+                None
+            };
+            let source = if self.lanes == 1 {
+                sources[attempts % sources.len()]
+            } else {
+                sources[lane]
+            };
+            match self.request(easy, source, span) {
+                Ok(()) if !ranges => return Ok(()),
+                Ok(()) => attempts = 0,
+                Err(err) => {
+                    attempts += 1;
+                    if self.cancelled()
+                        || matches!(exit_code(&err), 7 | 8 | 9 | 17 | 32)
+                        || (opts.max_tries != 0 && attempts >= opts.max_tries)
+                        || (matches!(exit_code(&err), 3 | 22 | 24) && attempts >= sources.len())
+                    {
+                        return Err(err);
+                    }
+                    self.entry.wait(Duration::from_secs(opts.retry_wait))?;
+                }
+            }
+        }
+    }
+
+    fn run_lanes(&self, sources: &[usize], ranges: bool, primary: &mut Client) -> Result<()> {
+        let count = self.control.lock().count();
+        let error = Mutex::new(None);
+        thread::scope(|scope| -> Result<()> {
+            let run = |lane: usize, easy: &mut Client| {
+                let edge = |i: usize| count * i as u64 / self.lanes as u64;
+                if let Err(err) = self.lane(easy, lane, sources, edge(lane)..edge(lane + 1), ranges)
+                {
+                    error.lock().get_or_insert(err);
+                    self.interrupted.store(true, Relaxed);
+                }
+            };
+            for lane in 1..self.lanes {
+                let mut client = primary.fork()?;
+                thread::Builder::new().spawn_scoped(scope, move || run(lane, &mut client))?;
+            }
+            run(0, primary);
+            Ok(())
+        })?;
+        if let Some(e) = error.into_inner() {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
+    let job = &entry.job;
+    let opts = &job.options;
+    let mut easy = Client::new()?;
+    let (primary, mut meta) = probe(entry, &mut easy)?;
+    let mut urls = job.sources.clone();
+    let mut http_digest = None;
+    if opts.enable_metalink && !opts.http_accept_gzip {
+        if job.integrity.whole.is_none() {
+            http_digest = meta.digest.take();
+        }
+        // Only accept server-supplied duplicates inside the original origin.
+        // Explicit user-provided mirrors can span hosts and protocols.
+        if job.integrity.whole.is_some() || http_digest.is_some() {
+            for link in meta.duplicates.drain(..) {
+                let Ok(mirror) = urls[primary].join(&link) else {
+                    continue;
+                };
+                if mirror.origin() == urls[primary].origin()
+                    && mirror.username().is_empty()
+                    && mirror.password().is_none()
+                    && !urls.contains(&mirror)
+                {
+                    urls.push(mirror);
+                }
+            }
+        }
+    }
+    let total = job.size.or(meta.size);
+    entry.total.store(total.unwrap_or(0), Relaxed);
+    if opts.dry_run {
+        return Ok(());
+    }
+    if entry.cancelled() {
+        return Err(failure(7, "interrupted"));
+    }
+    let mut path = entry.status.lock().path.clone();
+    if opts.out.is_none() && path == job.path {
+        if let Some(name) = &meta.filename {
+            path.set_file_name(name);
+        }
+    }
+    let (path, file, resume) = open(entry, &path)?;
+    entry.status.lock().path = path.clone();
+    let ctrl = sidecar(&path);
+    let existing = file.metadata()?.len();
+    let identity = Sha256::digest(format!(
+        "{}\n{}",
+        job.sources[0],
+        meta.etag.as_deref().unwrap_or("")
+    ))
+    .into();
+    let width = job
+        .integrity
+        .pieces
+        .as_ref()
+        .map_or(opts.piece_length, |(n, _)| *n);
+    let verify = existing > 0
+        && opts.check_integrity
+        && total.is_some()
+        && (job.integrity.pieces.is_some() || job.integrity.whole.is_some());
+    let mut prefix = 0;
+    let mut control = if verify {
+        let mut c = Control::new(width, total.unwrap(), identity)?;
+        check_existing(entry, &path, &mut c)?;
+        c
+    } else if resume && ctrl.exists() {
+        Control::load(
+            &ctrl,
+            total.context("cannot resume without length")?,
+            existing,
+            identity,
+        )?
+    } else {
+        let mut c = Control::new(width, total.unwrap_or(0), identity)?;
+        if resume && existing > 0 {
+            if total.is_none() && !opts.resume && entry.completed.load(Relaxed) > 0 {
+                // A paused stream of unknown length can only be replayed.
+                file.set_len(0)?;
+            } else {
+                if total.is_none() || existing > c.total {
+                    return Err(failure(8, "cannot resume this file"));
+                }
+                prefix = existing;
+                let complete = if existing == c.total {
+                    c.count()
+                } else {
+                    existing / c.width
+                };
+                for i in 0..complete {
+                    c.mark(i);
+                }
+            }
+        }
+        c
+    };
+    let completed = control.completed().max(prefix);
+    entry.completed.store(completed, Relaxed);
+    if !resume {
+        file.set_len(0)?;
+    }
+    if let Some(total) = total {
+        control.save(&ctrl, &file)?;
+        match opts.file_allocation.as_str() {
+            "prealloc" | "falloc" if total > 0 => FileExt::allocate(&file, total)?,
+            "trunc" => file.set_len(total)?,
+            _ => {}
+        }
+    }
+    let mut sources = Vec::new();
+    let mut hosts = HashMap::new();
+    let cap = opts
+        .split
+        .min((128 / manager.opts().max_concurrent_downloads.max(1)).max(1))
+        .min((total.unwrap_or(0) / opts.min_split_size).max(1) as usize)
+        .min(control.count().max(1) as usize);
+    let order = (primary..urls.len()).chain(0..primary).collect::<Vec<_>>();
+    for &i in order
+        .iter()
+        .cycle()
+        .take(urls.len() * opts.max_connection_per_server)
+    {
+        let url = &urls[i];
+        let used = hosts.entry(url.host_str()).or_insert(0);
+        if *used < opts.max_connection_per_server {
+            sources.push(i);
+            *used += 1;
+        }
+        if sources.len() >= cap {
+            break;
+        }
+    }
+    let ranges = total.is_some()
+        && !opts.http_accept_gzip
+        && (completed > 0 || (meta.ranges && sources.len() > 1));
+    if !ranges && completed > 0 && Some(completed) != total {
+        return Err(failure(8, "cannot resume encoded data"));
+    }
+    let lanes = if ranges { sources.len() } else { 1 };
+    let mut tx = Transfer {
+        manager,
+        entry,
+        file,
+        sidecar: ctrl,
+        total,
+        width: control.width,
+        prefix,
+        control: Mutex::new(control),
+        primary,
+        meta,
+        lanes,
+        sources: urls,
+        interrupted: AtomicBool::new(false),
+    };
+    if Some(completed) != total {
+        let mut result = tx.run_lanes(
+            if lanes == 1 { &order } else { &sources },
+            ranges,
+            &mut easy,
+        );
+        if ranges
+            && completed == 0
+            && !entry.cancelled()
+            && result
+                .as_ref()
+                .is_err_and(|e| matches!(exit_code(e), 3 | 6 | 8 | 22 | 29))
+        {
+            // A mirror ignored Range, or failed after other lanes completed.
+            // Restart with one stream; never append a 200 response to a partial file.
+            tx.lanes = 1;
+            tx.interrupted.store(false, Relaxed);
+            tx.control.lock().reset();
+            tx.checkpoint(true)?;
+            result = tx.run_lanes(&order, false, &mut easy);
+        }
+        if let Err(error) = result {
+            tx.checkpoint(true)?;
+            return Err(error);
+        }
+    }
+    if let Some(total) = total {
+        ensure!(
+            tx.control.lock().completed() == total,
+            "incomplete transfer"
+        );
+        if tx.file.metadata()?.len() != total {
+            tx.file.set_len(total)?;
+        }
+    }
+    tx.file.sync_all()?;
+    let verification = job
+        .integrity
+        .verify(&path, || entry.cancelled())
+        .and_then(|()| {
+            if let Some(hash) = http_digest {
+                if !hash.matches(&mut File::open(&path)?, &|| entry.cancelled())? {
+                    return Err(failure(32, "HTTP digest mismatch"));
+                }
+            }
+            Ok(())
+        });
+    if let Err(e) = verification {
+        if exit_code(&e) == 32 {
+            if job.integrity.pieces.is_some() && total.is_some() {
+                let mut c = tx.control.lock();
+                check_existing(entry, &path, &mut c)?;
+                if c.completed() == c.total {
+                    c.reset();
+                }
+            } else {
+                tx.control.lock().reset();
+            }
+        }
+        tx.checkpoint(true)?;
+        return Err(e);
+    }
+    if total.is_some() {
+        fs::remove_file(&tx.sidecar)?;
+    }
+    Ok(())
+}

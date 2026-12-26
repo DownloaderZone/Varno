@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 508" width="900" height="508" role="img" aria-labelledby="title desc">
+  <title id="title">aria2c Linux HTTP loopback benchmark</title>
+  <desc id="desc">For one and four connections the Rust engine used less memory and achieved higher throughput. CPU time was lower for one connection and higher for four.</desc>
+  <style>
+    text { font: 16px system-ui, sans-serif; fill: #e8eef7 }
+    .heading { font-size: 20px; font-weight: 700 }
+    .unit { fill: #b5c5db; font-size: 14px }
+    .old { fill: #91a6c5 }
+    .new { fill: #46dfbc }
+    .value { font-weight: 600; font-variant-numeric: tabular-nums }
+    .axis { stroke: #53657e; stroke-width: 1 }
+  </style>
+  <rect width="900" height="508" rx="16" fill="#101b2d"/>
+  <text x="28" y="36" class="heading">128 MiB · HTTP loopback</text>
+  <rect x="508" y="22" width="15" height="15" rx="3" class="old"/>
+  <text x="532" y="36">aria2 1.37.0</text>
+  <rect x="678" y="22" width="15" height="15" rx="3" class="new"/>
+  <text x="703" y="36">Rust engine</text>
+  <path d="M28 57H872M28 203H872M28 349H872" class="axis"/>
+  <g transform="translate(0 86)">
+    <text x="28" class="heading">Throughput</text>
+    <text x="180" class="unit">MiB/s · higher is better</text>
+    <text x="28" y="40">1 connection</text>
+    <text x="28" y="88">4 connections</text>
+    <path d="M180 14V102" class="axis"/>
+    <rect x="180" y="15" width="233" height="16" rx="3" class="old"/>
+    <rect x="180" y="35" width="334" height="16" rx="3" class="new"/>
+    <rect x="180" y="63" width="233" height="16" rx="3" class="old"/>
+    <rect x="180" y="83" width="585" height="16" rx="3" class="new"/>
+    <g class="value"><text x="423" y="29">775.8</text><text x="524" y="49">1,114.5</text>
+    <text x="423" y="77">775.4</text><text x="775" y="97">1,948.5</text></g>
+  </g>
+  <g transform="translate(0 232)">
+    <text x="28" class="heading">Peak RSS</text>
+    <text x="180" class="unit">MiB · lower is better</text>
+    <text x="28" y="40">1 connection</text>
+    <text x="28" y="88">4 connections</text>
+    <path d="M180 14V102" class="axis"/>
+    <rect x="180" y="15" width="500" height="16" rx="3" class="old"/>
+    <rect x="180" y="35" width="239" height="16" rx="3" class="new"/>
+    <rect x="180" y="63" width="584" height="16" rx="3" class="old"/>
+    <rect x="180" y="83" width="310" height="16" rx="3" class="new"/>
+    <g class="value"><text x="690" y="29">16.67</text><text x="429" y="49">7.97</text>
+    <text x="774" y="77">19.46</text><text x="500" y="97">10.33</text></g>
+  </g>
+  <g transform="translate(0 378)">
+    <text x="28" class="heading">CPU time</text>
+    <text x="180" class="unit">Seconds per file · lower is better</text>
+    <text x="28" y="40">1 connection</text>
+    <text x="28" y="88">4 connections</text>
+    <path d="M180 14V102" class="axis"/>
+    <rect x="180" y="15" width="557" height="16" rx="3" class="old"/>
+    <rect x="180" y="35" width="257" height="16" rx="3" class="new"/>
+    <rect x="180" y="63" width="429" height="16" rx="3" class="old"/>
+    <rect x="180" y="83" width="514" height="16" rx="3" class="new"/>
+    <g class="value"><text x="747" y="29">0.13</text><text x="447" y="49">0.06</text>
+    <text x="619" y="77">0.10</text><text x="704" y="97">0.12</text></g>
+  </g>
+</svg>

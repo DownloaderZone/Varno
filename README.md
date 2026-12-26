@@ -1,0 +1,171 @@
+# aria2c v3.0.0
+
+**A segmented download manager for HTTP, HTTPS, FTP, SFTP and Metalink.**
+
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Build](#linux-build-and-verification) · [CLI](#cli) · [Migration](#rpc-and-migration-limits)
+
+Version 3 replaces the C++ engine and Autotools build in the DownloaderZone
+fork with a Rust library and the `aria2c` command. Parallel workers write
+directly to different offsets in the same file. You can combine mirrors,
+resume interrupted transfers, verify checksums and manage a queue over RPC.
+
+## Quick start
+
+With current stable Rust and a C toolchain installed:
+
+```sh
+git clone --branch v3.0.0 https://github.com/DownloaderZone/aria2.git
+cd aria2
+cargo build --release --locked
+target/release/aria2c --version
+target/release/aria2c --no-conf -x4 -s4 -k4M -d downloads https://example.org/file.iso
+```
+
+Replace the example URL with your file. `-x4` allows four connections to one
+host, `-s4` requests up to four segments, and `-k4M` sets the minimum split
+size. Use `-j` to control how many files download at once.
+
+## Benchmarks
+
+On a Linux loopback test with a 128 MiB file, the Rust engine reached
+**1.44× the throughput** of aria2 1.37.0 with one connection and **2.51×**
+with four. Peak memory fell by **52%** and **47%**, respectively.
+Four connections cost the Rust client 0.02 more CPU seconds per file.
+
+![Three paired bar charts comparing throughput, peak resident memory and CPU time for the Rust engine and aria2 1.37.0. Values are in the table below.](docs/benchmarks.svg)
+
+| Median per download | aria2 1.37.0 · 1 conn. | Rust · 1 conn. | aria2 1.37.0 · 4 conn. | Rust · 4 conn. |
+|:--|--:|--:|--:|--:|
+| Throughput (MiB/s) ↑ | 775.8 | **1,114.5** | 775.4 | **1,948.5** |
+| Peak RSS (MiB) ↓ | 16.67 | **7.97** | 19.46 | **10.33** |
+| CPU time (s) ↓ | 0.13 | **0.06** | **0.10** | 0.12 |
+
+### How the comparison was run
+
+- **Builds:** the pre-release Rust engine that became v3.0.0 (still labelled
+  2.0.1 during measurement), built with `cargo build --release --locked`
+  and Rust 1.98.0, versus the system `/usr/bin/aria2c` 1.37.0.
+  The previous DownloaderZone C++ 2.0.1 build was not measured.
+- **Host:** Linux x86-64, four logical CPUs, about 8 GiB RAM. A local
+  HTTP/1.1 server served random bytes from memory with range support.
+  Both clients wrote to the same `tmpfs` filesystem.
+- **Settings:** `--no-conf --no-netrc=true --quiet=true --file-allocation=none
+  --disk-cache=16M -k1M`, with `-x1 -s1` or `-x4 -s4`. Client order
+  alternated. One warm-up per configuration was excluded.
+- **Measurement:** throughput uses file size divided by wall time including
+  process startup. GNU `time` measured peak resident memory and combined
+  user and system CPU time. Every output passed SHA-256 verification.
+
+These results measure local transfer overhead. Internet bandwidth, round-trip
+time, storage and server limits can change the outcome. In a separate
+64 MiB run, four-connection throughput was 973.0 MiB/s for Rust and
+387.9 MiB/s for aria2 1.37.0. The fixture observed some early socket
+closures during range requests; all final file hashes matched.
+
+## Architecture
+
+aria2c is a segmented download manager built with Cargo. The CLI, scheduler,
+range planning, file writes, progress files, checksum handling, Metalink parser
+and RPC dispatch are Rust. HTTP uses reqwest with rustls, FTP uses Tokio
+sockets, and SFTP uses russh and russh-sftp. The Cargo target has no
+dependency on libcurl, OpenSSL, libssh2 or the C++ downloader. The `ring`
+cryptography provider includes native C and assembly routines.
+
+## Linux build and verification
+
+Use current stable Rust and a system linker and C toolchain (`build-essential`
+on Debian/Ubuntu) for the cryptography dependency. HTTPS uses WebPKI roots
+and can load additional PEM roots with `--ca-certificate`.
+
+From the repository root on Linux:
+
+```sh
+cargo fmt --all --check
+cargo check --all-targets --locked
+cargo test --all-targets --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo build --release --locked
+target/release/aria2c --version
+```
+
+The repository includes `Cargo.lock` for repeatable dependency resolution.
+Tests under `tests/` serve deterministic bytes over loopback. Unit tests use
+the original `.aria2` fixture and exercise RPC without listening on a public
+port. To compare builds, use identical sources, concurrency, disk cache and
+output filesystem, and verify the output checksum before recording results.
+
+## CLI
+
+```sh
+target/release/aria2c --no-conf -x4 -s4 -k4M -d downloads https://example.org/file
+target/release/aria2c --no-conf -c -o image.iso https://example.org/image.iso
+target/release/aria2c --no-conf -j3 -i queue.txt --save-session=pending.txt
+target/release/aria2c --no-conf -M files.meta4 --select-file=1,3-5 -V
+```
+
+URI arguments are mirrors of one file unless `-Z` is set. Input files use
+one job per line, tab-separated mirrors and indented per-job options.
+`-P` expands numeric ranges, letter ranges and brace lists. Use `--help`
+for the implemented flags. Config is read from `--conf-path`, otherwise
+`~/.aria2/aria2.conf` or the XDG config directory. CLI settings override
+scalar config values. Use `--no-conf` when trying the Rust build alongside
+an existing installation with other options.
+
+HTTP ranges are checked against the requested offsets and total length
+before writing. Servers that ignore parallel ranges trigger a single-stream
+restart for a fresh download. Compressed transfers use a single stream.
+SFTP requires an existing OpenSSH `known_hosts` file at `~/.ssh/known_hosts`
+or `--ssh-known-hosts`. Use `--ssh-private-key` for key authentication.
+FTP uses passive binary mode. FTP and SFTP currently require direct
+connections. Cookie files use `cookie_store` JSON; legacy Netscape cookie
+files need conversion. Each job maintains its own cookie jar, so separate
+jobs writing one cookie file can overwrite each other's updates.
+
+Each job uses at most `--split` transfer workers, additionally limited by
+the file size, per-host limit and session concurrency. `--disk-cache` bounds
+the per-job write buffers, capped at 128 KiB per lane. The OS page cache is
+separate. `--max-download-limit` is divided between lanes; the overall limit
+uses a shared clock. `--file-allocation` defaults to `none`.
+
+## Progress and sessions
+
+Data is written directly to the destination. A partial destination is not
+evidence of a successful transfer. For known lengths the `.aria2` sidecar
+records complete pieces. The writer syncs data before replacing the sidecar.
+Version 1 files use the original network-order fields, followed by a Rust
+source/validator tag. The reader also accepts native-endian version 0.
+Incomplete legacy blocks are fetched again. Keep backups of important
+partial files until interoperability has been validated on the target server.
+No control file is generated for an unknown-length stream.
+
+`--checksum=sha-256=HEX` verifies the result. `-V` checks existing bytes
+against available checksums; Metalink pieces with matching hashes can be
+reused. The saved session contains pending URI groups, output paths and
+whole-file checksums. Protect it as private data: URLs may carry credentials.
+Reload the original Metalink to retain its piece hashes.
+
+## RPC and migration limits
+
+Set `ARIA2_RPC_SECRET` in the server environment, then start with
+`--enable-rpc`. JSON-RPC over HTTP POST and WebSocket uses `/jsonrpc`;
+XML-RPC uses `/rpc`. The listener binds to `127.0.0.1:6800` by default.
+Supply `token:<secret>` as the first parameter, including within each
+`system.multicall` item. Use `system.listMethods` to discover methods.
+Use a private SSH tunnel for remote clients. RPC grants filesystem write
+access as the process user; run it under an unprivileged account.
+
+| Migrating from the C++ fork | v3.0.0 |
+|:--|:--|
+| Build and library | Cargo; Rust API via `Options`, `jobs`, `Manager` and `State`. No C++ ABI adapter. |
+| CLI and configuration | Partial compatibility. Start with `--no-conf` and check `--help` before reusing a configuration. |
+| RPC | Loopback only. Pause a download before changing its URIs or options. |
+| Cookies | JSON files. Browser SQLite and Netscape imports are unavailable. |
+| Localization | English CLI output. |
+| BitTorrent and DHT | Excluded since this fork's 2.0 release. |
+
+The Linux test suite covers the Rust engine and selected legacy fixtures.
+Full parity with the historical C++ test suite remains unverified.
+
+## License
+
+[GPL-2.0-or-later](COPYING) · [Contributors](AUTHORS)

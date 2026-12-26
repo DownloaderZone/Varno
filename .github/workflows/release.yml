@@ -1,222 +1,64 @@
-name: release
-
+name: Rust release
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+  pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  version:
-    name: Get version and create tag
-    runs-on: ubuntu-22.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.tag.outputs.tag }}
+  check:
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-    - id: version
-      name: Get version
-      run: |
-        VER=$(sed -n 's/^AC_INIT(\[aria2\],\[\([^]]*\)\].*/\1/p' configure.ac)
-        if [ -z "$VER" ]; then
-          echo "::error::Could not read the version from configure.ac"
-          exit 1
-        fi
-        echo "version=$VER" >> "$GITHUB_OUTPUT"
-        echo "version=$VER"
-    - id: tag
-      name: Create tag
-      env:
-        TAG: v${{ steps.version.outputs.version }}
-      run: |
-        if git rev-parse "$TAG" >/dev/null 2>&1; then
-          echo "Tag $TAG already exists, skipping"
-        else
-          git tag "$TAG"
-          git push origin "$TAG"
-        fi
-        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked --all-targets
 
-  source:
-    name: Source tarballs
-    needs: version
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-    - name: Install build dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          autoconf automake autotools-dev autopoint libtool pkg-config \
-          gettext libssl-dev libgnutls28-dev libc-ares-dev zlib1g-dev \
-          libsqlite3-dev libssh2-1-dev libxml2-dev libexpat1-dev \
-          nettle-dev libcppunit-dev python3-docutils xz-utils
-    - name: Generate ChangeLog
-      run: |
-        set -euo pipefail
-        PREV=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
-        if [ -n "$PREV" ]; then
-          echo "ChangeLog for ${PREV}..HEAD"
-          git log --pretty=fuller --date=short "$PREV"..HEAD > ChangeLog
-        else
-          git log --pretty=fuller --date=short > ChangeLog
-        fi
-        head -n 5 ChangeLog
-    - name: Build source tarballs
-      run: |
-        set -euo pipefail
-        autoreconf -i
-        ./configure
-        make dist-bzip2 dist-gzip dist-xz
-        ls -l aria2-*.tar.*
-    - uses: actions/upload-artifact@v4
-      with:
-        name: source
-        path: aria2-*.tar.*
-        if-no-files-found: error
-
-  windows:
-    name: Windows binary (${{ matrix.arch }})
-    needs: version
-    runs-on: ubuntu-22.04
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
     strategy:
-      fail-fast: false
       matrix:
         include:
-        - host: i686-w64-mingw32
-          arch: win32bit
-        - host: x86_64-w64-mingw32
-          arch: win64bit
-    steps:
-    - uses: actions/checkout@v7
-    - name: Build aria2c.exe
-      env:
-        HOST: ${{ matrix.host }}
-        ARCH: ${{ matrix.arch }}
-        TAG: ${{ needs.version.outputs.tag }}
-        VERSION: ${{ needs.version.outputs.version }}
-        REPO: ${{ github.repository }}
-      run: |
-        set -euo pipefail
-        docker build -f Dockerfile.mingw \
-          --build-arg HOST="$HOST" \
-          --build-arg ARIA2_REPO="$REPO" \
-          --build-arg ARIA2_VERSION="$TAG" \
-          --build-arg ARIA2_REF="refs/tags/$TAG" \
-          -t "aria2-mingw-$HOST" .
-        mkdir -p out
-        docker run --rm -v "$PWD/out:/out" "aria2-mingw-$HOST" cp /aria2/src/aria2c.exe /out
-        mv out/aria2c.exe "aria2-$VERSION-$ARCH.exe"
-        ls -l "aria2-$VERSION-$ARCH.exe"
-    - uses: actions/upload-artifact@v4
-      with:
-        name: windows-${{ matrix.arch }}
-        path: aria2-*.exe
-        if-no-files-found: error
-
-  macos:
-    name: macOS binary
-    needs: version
-    runs-on: macos-14
-    steps:
-    - uses: actions/checkout@v7
-    - name: Install build dependencies
-      run: |
-        brew install cppunit gettext openssl libssh2 c-ares sqlite3 \
-          autoconf automake pkg-config libtool
-    - name: Build aria2c
-      env:
-        VERSION: ${{ needs.version.outputs.version }}
-      run: |
-        set -euo pipefail
-        autoreconf -i
-        ./configure \
-          --without-openssl --without-gnutls --with-appletls \
-          --disable-nls
-        make -j"$(sysctl -n hw.ncpu)"
-        src/aria2c --version
-        ARCH=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
-        mkdir -p "aria2-$VERSION-osx-$ARCH"
-        cp src/aria2c README.rst COPYING "aria2-$VERSION-osx-$ARCH/"
-        tar czf "aria2-$VERSION-osx-$ARCH.tar.gz" "aria2-$VERSION-osx-$ARCH"
-        ls -l "aria2-$VERSION-osx-$ARCH.tar.gz"
-    - uses: actions/upload-artifact@v4
-      with:
-        name: macos
-        path: aria2-*.tar.gz
-        if-no-files-found: error
-
-  linux:
-    name: Linux binary (${{ matrix.arch }})
-    needs: version
+          - os: ubuntu-24.04
+            arch: linux-amd64
+          - os: ubuntu-24.04-arm
+            arch: linux-arm64
+          - os: macos-15
+            arch: macos-arm64
     runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - os: ubuntu-24.04
-          arch: amd64
-          platform: linux/amd64
-        - os: ubuntu-24.04-arm
-          arch: arm64
-          platform: linux/arm64
     steps:
-    - uses: actions/checkout@v7
-    - uses: docker/setup-qemu-action@v3
-    - uses: docker/setup-buildx-action@v3
-    - name: Build aria2c static binary
-      env:
-        ARCH: ${{ matrix.arch }}
-        PLATFORM: ${{ matrix.platform }}
-        TAG: ${{ needs.version.outputs.tag }}
-        VERSION: ${{ needs.version.outputs.version }}
-      run: |
-        set -euo pipefail
-        docker buildx build \
-          --platform "$PLATFORM" \
-          -f Dockerfile.linux \
-          -t "aria2-linux-$ARCH" \
-          --load .
-        mkdir -p out
-        docker run --rm --platform "$PLATFORM" -v "$PWD/out:/out" "aria2-linux-$ARCH" cp /aria2/src/aria2c /out/
-        mkdir -p "aria2-$VERSION-linux-$ARCH"
-        cp out/aria2c README.rst COPYING "aria2-$VERSION-linux-$ARCH/"
-        tar czf "aria2-$VERSION-linux-$ARCH.tar.gz" "aria2-$VERSION-linux-$ARCH"
-        cp "aria2-$VERSION-linux-$ARCH.tar.gz" "aria2-linux-$ARCH.tar.gz"
-        cp out/aria2c "aria2c-$VERSION-linux-$ARCH"
-        cp out/aria2c "aria2c-linux-$ARCH"
-        ls -lh aria2*
-    - uses: actions/upload-artifact@v4
-      with:
-        name: linux-${{ matrix.arch }}
-        path: |
-          aria2-*-linux-${{ matrix.arch }}.tar.gz
-          aria2-linux-${{ matrix.arch }}.tar.gz
-          aria2c-*-linux-${{ matrix.arch }}
-          aria2c-linux-${{ matrix.arch }}
-        if-no-files-found: error
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable build --locked --release --bin aria2c
+      - name: Package binary
+        run: |
+          cp target/release/aria2c aria2c
+          tar czf aria2-${{ matrix.arch }}.tar.gz aria2c README.md docs/benchmarks.svg COPYING AUTHORS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}
+          path: aria2-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
 
   publish:
-    name: Create GitHub release
-    needs: [version, source, windows, macos, linux]
-    runs-on: ubuntu-22.04
+    needs: build
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-    - uses: actions/download-artifact@v4
-      with:
-        path: dist
-        merge-multiple: true
-    - name: List artifacts
-      run: ls -l dist
-    - uses: softprops/action-gh-release@v2
-      with:
-        tag_name: ${{ needs.version.outputs.tag }}
-        generate_release_notes: true
-        fail_on_unmatched_files: true
-        files: dist/*
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
+          git archive --prefix="aria2-$version/" -o "dist/aria2-$version.tar.gz" HEAD
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          gh release create "v$version" --target "$GITHUB_SHA" --generate-notes dist/*
