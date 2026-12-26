@@ -1,0 +1,51 @@
+name: Windows packages
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            cpu: x86_64
+            mingw: x86-64
+          - arch: x86
+            cpu: i686
+            mingw: i686
+    env:
+      TARGET: ${{ matrix.cpu }}-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-${{ matrix.mingw }} zip
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$TARGET"
+      - name: Cross-compile on Linux
+        run: cargo +stable build --locked --release --bin aria2c --target "$TARGET"
+      - name: Inspect executable and package
+        run: |
+          cp "target/$TARGET/release/aria2c.exe" .
+          ${{ matrix.cpu }}-w64-mingw32-objdump -p aria2c.exe | grep 'DLL Name'
+          zip -9 "aria2-windows-${{ matrix.arch }}.zip" aria2c.exe README.md docs/benchmarks.svg COPYING AUTHORS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-${{ matrix.arch }}
+          path: aria2-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error

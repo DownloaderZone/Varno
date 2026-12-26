@@ -43,8 +43,13 @@ jobs:
           path: aria2-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
+  windows:
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    uses: ./.github/workflows/windows.yml
+
   publish:
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -60,5 +65,5 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
           git archive --prefix="aria2-$version/" -o "dist/aria2-$version.tar.gz" HEAD
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
           gh release create "v$version" --target "$GITHUB_SHA" --generate-notes dist/*
