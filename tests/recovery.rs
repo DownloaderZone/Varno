@@ -131,12 +131,27 @@ fn failed_final_chunk_does_not_complete_download() {
     assert_ne!(run(&dir, &listener, &[HEAD, bad]).0, 0);
     let saved = fs::read(dir.path().join("file.aria2")).unwrap();
     assert_eq!(saved[34] & 0x20, 0);
-    let tail = "206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\n\r\nijk";
+    let tail =
+        "206 Partial Content\r\nContent-Range: bytes 8-10/11\r\nContent-Length: 3\r\n\r\nijk";
     let (code, log) = run(&dir, &listener, &[HEAD, tail]);
     assert_eq!(code, 0);
     assert!(log[1].contains("range: bytes=8-10"));
     assert_eq!(fs::read(dir.path().join("file")).unwrap(), BODY);
     assert!(!dir.path().join("file.aria2").exists());
+}
+
+#[test]
+fn restart_without_validator_replaces_old_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let head = "200 OK\r\nContent-Length: 11\r\n\r\n";
+    let short = "200 OK\r\nContent-Length: 11\r\n\r\nXXXXXXXX";
+    assert_ne!(run(&dir, &listener, &[head, short]).0, 0);
+    assert!(dir.path().join("file.aria2").exists());
+    let (code, log) = run(&dir, &listener, &[head, FULL]);
+    assert_eq!(code, 0);
+    assert!(!log[1].contains("range: bytes="));
+    assert_eq!(fs::read(dir.path().join("file")).unwrap(), BODY);
 }
 
 #[test]

@@ -601,3 +601,24 @@ impl Manager {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn changing_concurrency_respects_live_reservations() {
+        let mut opts = Options::try_parse_from(["varno", "-j2"]).unwrap();
+        let manager = Manager::new(opts.clone());
+        manager.0.queue.lock().active = 2;
+        let first = manager.reserve_workers(128);
+        assert_eq!(first.count(), 64);
+        opts.max_concurrent_downloads = 1;
+        manager.limits(&opts);
+        let second = manager.reserve_workers(128);
+        assert_eq!(first.count() + second.count(), 128);
+        drop((first, second));
+        assert_eq!(manager.0.queue.lock().extra_workers, 0);
+    }
+}
