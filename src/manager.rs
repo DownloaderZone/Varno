@@ -1,4 +1,4 @@
-use crate::{control::atomic_write, download, exit_code, Job, Options};
+use crate::{control::private_write, download, exit_code, Job, Options};
 use anyhow::{bail, ensure, Context, Result};
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -431,7 +431,7 @@ impl Manager {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let entries = self.entries();
-        atomic_write(path, |file| {
+        private_write(path, |file| {
             for e in entries {
                 let s = e.status.lock();
                 if matches!(s.state, State::Complete | State::Removed) {

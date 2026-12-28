@@ -16,17 +16,44 @@ pub(crate) fn sidecar(path: &Path) -> PathBuf {
     name.into()
 }
 
-pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn private_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    atomic_write(path, true, write)
+}
+
+fn atomic_write(
+    path: &Path,
+    private: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("missing parent directory")?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    #[cfg(not(windows))]
-    let mut temp = NamedTempFile::new_in(parent)?;
+    let mut temp = if private {
+        private_temp(parent)?
+    } else {
+        NamedTempFile::new_in(parent)?
+    };
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn private_temp(parent: &Path) -> Result<NamedTempFile> {
+    #[cfg(unix)]
+    {
+        Ok(NamedTempFile::new_in(parent)?)
+    }
     #[cfg(windows)]
-    let mut temp: NamedTempFile = {
+    {
         use active_rpc_key_acl::{check_key_file_acl, restrict_key_file_acl};
         use std::os::windows::fs::OpenOptionsExt;
         let temp = tempfile::Builder::new().make_in(parent, |name| {
@@ -43,14 +70,8 @@ pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<
         restrict_key_file_acl(file)
             .and_then(|()| check_key_file_acl(file))
             .map_err(anyhow::Error::msg)?;
-        temp
-    };
-    write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
-    Ok(())
+        Ok(temp)
+    }
 }
 
 pub(crate) struct Control {
@@ -204,7 +225,8 @@ impl Control {
     }
     pub fn save(&mut self, path: &Path, data: &File) -> Result<()> {
         data.sync_data()?;
-        atomic_write(path, |file| {
+        // The progress map contains a source digest and bitmap, never the URL.
+        atomic_write(path, false, |file| {
             file.write_all(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0])?;
             file.write_all(&(self.width as u32).to_be_bytes())?;
             file.write_all(&self.total.to_be_bytes())?;

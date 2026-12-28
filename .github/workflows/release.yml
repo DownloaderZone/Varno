@@ -53,7 +53,7 @@ jobs:
             arch: linux-amd64
           - os: ubuntu-24.04-arm
             arch: linux-arm64
-          - os: macos-15
+          - os: macos-26
             arch: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:

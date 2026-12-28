@@ -39,6 +39,12 @@ jobs:
           rustup target add --toolchain stable "$TARGET"
       - name: Cross-compile on Linux
         run: cargo +stable build --locked --release --target "$TARGET"
+      - name: Check Windows AMD64 executable under Linux Wine
+        if: matrix.arch == 'amd64' && !inputs.tag
+        timeout-minutes: 6
+        run: |
+          sudo apt-get install -y --no-install-recommends wine64
+          WINEDEBUG=-all python3 tests/wine.py "target/$TARGET/release/varno.exe"
       - name: Inspect executable and package
         run: |
           # Historical tags only build aria2c.exe.

@@ -185,7 +185,7 @@ impl Request<'_> {
             let store = jar
                 .lock()
                 .map_err(|_| anyhow::anyhow!("cookie store unavailable"))?;
-            crate::control::atomic_write(path, |f| {
+            crate::control::private_write(path, |f| {
                 cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, f)
                     .map_err(|e| anyhow::anyhow!("cannot save cookies: {e}"))
             })?;

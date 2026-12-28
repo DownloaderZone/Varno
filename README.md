@@ -162,9 +162,10 @@ one full restart. This can replace the existing bytes. Saved sessions omit
 URL usernames and passwords; supply credentials separately after reloading.
 Query strings can still contain access tokens. Store sessions, cookies and
 downloads under private directories. On Windows, Varno applies and checks
-an owner-only ACL before writing sessions, cookies and checkpoints. These
-writes require a filesystem supporting ACLs. Downloaded content inherits
-the destination directory's permissions.
+an owner-only ACL before writing sessions and cookies. These writes fail
+if the filesystem cannot confirm private access. Downloaded content and
+progress maps inherit the destination directory's permissions. Progress
+maps store a hash of the source and validator, never the URL itself.
 Reload the original Metalink to retain its piece hashes.
 
 ## RPC and migration limits
