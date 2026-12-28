@@ -191,7 +191,10 @@ impl Manager {
         let mut q = self.0.queue.lock();
         let concurrent = self.0.concurrent.load(Relaxed).clamp(1, 128);
         let available = 128usize.saturating_sub(q.active + q.extra_workers);
-        let extra = wanted.min(128 / concurrent).saturating_sub(1).min(available);
+        let extra = wanted
+            .min(128 / concurrent)
+            .saturating_sub(1)
+            .min(available);
         q.extra_workers += extra;
         Workers {
             inner: &self.0,
