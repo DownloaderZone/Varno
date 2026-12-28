@@ -97,7 +97,9 @@ def soak(root, base, port, seconds):
             except urllib.error.URLError:
                 assert child.poll() is None and time.monotonic() - start < 10
                 time.sleep(0.05)
-        count = peak_rss = peak_fds = 0
+        count = peak_rss = peak_fds = peak_threads = 0
+        hourly = {}
+        report_at = 0
         while time.monotonic() - start < seconds:
             batch = [f"soak-{count+i}" for i in range(8)]
             for name in batch:
@@ -115,16 +117,34 @@ def soak(root, base, port, seconds):
                 path = root / name
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA
                 path.unlink()
-            rss = int((proc / "status").read_text().split("VmRSS:")[1].split()[0])
+            status = (proc / "status").read_text()
+            rss = int(status.split("VmRSS:")[1].split()[0])
+            high_water = int(status.split("VmHWM:")[1].split()[0])
+            threads = int(status.split("Threads:")[1].split()[0])
             fds = len(list((proc / "fd").iterdir()))
             peak_rss, peak_fds = max(peak_rss, rss), max(peak_fds, fds)
-            assert rss < 128 * 1024 and fds < 128, (rss, fds)
-            time.sleep(0.5)
+            peak_threads = max(peak_threads, threads)
+            assert high_water < 128 * 1024 and fds < 128 and threads < 64, (high_water, fds, threads)
+            assert int(stats["numActive"]) == int(stats["numWaiting"]) == 0
+            elapsed = time.monotonic() - start
+            hour = int(elapsed // 3600)
+            hourly[hour] = max(hourly.get(hour, 0), fds)
+            if elapsed >= report_at:
+                print(json.dumps(dict(elapsed=int(elapsed), verified=count, rss_kib=rss,
+                                      high_water_kib=high_water, threads=threads, fds=fds,
+                                      history=stats["numStopped"])), flush=True)
+                report_at += 600
+            time.sleep(10 if seconds >= 3600 else 0.5)
         assert not list(root.glob("*.aria2"))
+        if seconds >= 86400:
+            assert hourly[23] <= hourly[0] + 2, hourly
+            assert not all(hourly[h] > hourly[h-1] for h in range(13, 24)), hourly
         print(f"Soak: {count} verified files in {seconds}s; peak sampled idle RSS "
               f"{peak_rss} KiB, {peak_fds} descriptors", flush=True)
         assert call("shutdown") == "OK"
         assert child.wait(timeout=10) == 0
+        print(f"Clean shutdown; final idle RSS {rss} KiB, {fds} descriptors, "
+              f"{threads} threads (peak idle {peak_threads}); hourly FD peaks: {hourly}")
     finally:
         if child.poll() is None:
             child.kill()

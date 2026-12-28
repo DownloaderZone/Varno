@@ -122,21 +122,24 @@ jobs:
           version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           git archive --prefix="varno-$version/" -o "dist/varno-$version.tar.gz" HEAD
-          if [[ "${{ inputs.publish }}" == "true" ]]; then
-            # Cross-compiled artifacts remain available only as CI previews.
-            mkdir stable
-            mv "dist/varno-$version.tar.gz" dist/varno-linux-{amd64,arm64}.tar.gz stable/
-            mv dist previews
-            mv stable dist
-          fi
-          (cd dist && shopt -s nullglob && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          # Only include native-tested executables in the stable manifest.
+          mkdir stable
+          cp "dist/varno-$version.tar.gz" dist/varno-linux-{amd64,arm64}.tar.gz stable/
+          (cd stable && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.zip > PREVIEW-SHA256SUMS)
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
-          subject-path: dist/*
+          subject-path: |
+            dist/*
+            stable/SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: preview-packages
+          path: dist/*
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: verified-release
-          path: dist/*
+          path: stable/*
     outputs:
       version: ${{ steps.assemble.outputs.version }}
 
@@ -149,10 +152,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
-          name: verified-release
-          path: dist
-      - name: Verify provenance and checksums before release
-        working-directory: dist
+          name: preview-packages
+          path: preview
+      - name: Verify preview build provenance
+        working-directory: preview
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -161,7 +164,25 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-digest "$GITHUB_SHA"
           done
+          sha256sum --check --strict PREVIEW-SHA256SUMS
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: verified-release
+          path: dist
+      - name: Verify provenance and checksums before release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.provenance.outputs.version }}
+        run: |
+          for file in *; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA"
+          done
           sha256sum --check --strict SHA256SUMS
+          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz)
+          sha256sum "${files[@]}" | diff -u SHA256SUMS -
 
   publish:
     if: inputs.publish && !inputs.linux_runners_only && github.ref == 'refs/heads/master'

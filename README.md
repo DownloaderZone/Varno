@@ -158,13 +158,17 @@ separate. `--max-download-limit` is divided between lanes; the overall limit
 uses a shared clock. `--file-allocation` defaults to `none`.
 Each manager budgets up to 128 transfer workers across active jobs. Workers
 claim more ranges as they finish on large files. This limit excludes RPC,
-DNS and other runtime threads. The benchmarks above predate this change.
+DNS and other runtime threads. The loopback benchmarks above predate this change.
 
 ## Progress and sessions
 
 Data is written directly to the destination. A partial destination is not
 evidence of a successful transfer. For known lengths the `.aria2` sidecar
 records complete pieces. The writer syncs data before replacing the sidecar.
+Choose a private output directory with no symlinks or junctions in the path.
+Unix downloads and progress updates use the opened directory handle.
+Windows holds ancestor handles until completion and compares the destination's
+volume and file index with the open output handle.
 Version 1 files use the original network-order fields, followed by a Rust
 source/validator tag. The reader also accepts native-endian version 0.
 Maps without a verified source tag restart from zero unless piece hashes
@@ -205,7 +209,14 @@ Supply `token:<secret>` as the first parameter, including within each
 `system.multicall` item. Use `system.listMethods` to discover methods.
 Use a private SSH tunnel for remote clients. RPC grants filesystem write
 access as the process user; run it under an unprivileged account.
-Avoid command-line secrets because other processes may see the arguments.
+Inject `VARNO_RPC_SECRET` via the service manager's protected environment.
+It takes precedence over `ARIA2_RPC_SECRET` and the legacy config option.
+An explicitly empty environment value rejects startup. The deprecated
+`--rpc-secret` flag warns because arguments can appear in process listings.
+`--max-pending-downloads` limits active, paused and waiting jobs to 10,000
+by default. A Metalink group must fit in full. Each listener allows 64 HTTP
+connections with a five-second header deadline and 30-second connection
+lifetime before upgrade. Clients should reconnect after a timeout.
 RPC accepts up to 256 calls per batch including multicall entries, with
 eight concurrent dispatches and 32 WebSockets per process. Authenticate a
 WebSocket within 15 seconds using a single request to receive events.
@@ -222,6 +233,11 @@ The Apple Silicon binary is cross-compiled on an Intel Mac. CI checks
 the ARM64 architecture with `lipo` and runs the Rust tests on the Intel host.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
+The stable asset list is limited to source and native-tested Linux AMD64
+and ARM64 packages. Cross-compiled macOS and Windows packages are CI
+previews pending tests on the target OS and architecture. Wine and Intel
+macOS runs provide partial coverage only. An approval-gated publication
+has not been exercised. A ten-minute CI run cannot verify 24-hour stability.
 
 The v3.0.0 release predates the rename. Build from the current branch for
 `varno`. To also build the legacy `aria2c` command, run
