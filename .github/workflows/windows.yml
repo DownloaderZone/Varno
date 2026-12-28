@@ -27,7 +27,7 @@ jobs:
     env:
       TARGET: ${{ matrix.cpu }}-pc-windows-gnu
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
@@ -52,7 +52,7 @@ jobs:
           fi
           ${{ matrix.cpu }}-w64-mingw32-objdump -p aria2c.exe | grep 'DLL Name'
           zip -9 "$package-windows-${{ matrix.arch }}.zip" *.exe README.md docs/benchmarks.svg COPYING AUTHORS
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: windows-${{ matrix.arch }}
           path: '*-windows-${{ matrix.arch }}.zip'

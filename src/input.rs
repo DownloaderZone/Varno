@@ -31,10 +31,23 @@ pub(crate) fn valid_url(u: &Url) -> Result<()> {
 }
 
 pub(crate) fn clean_name(name: &str) -> Result<&str> {
+    for part in name.split('/') {
+        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+        ensure!(
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                && !device.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n)),
+            "invalid filename component"
+        );
+    }
     ensure!(
         !name.is_empty()
             && !name.contains(['\\', ':'])
             && !name.chars().any(char::is_control)
+            && !name.contains(['\u{061c}', '\u{200e}', '\u{200f}'])
+            && !name.contains(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             && Path::new(name)
                 .components()
                 .all(|p| matches!(p, Component::Normal(_))),

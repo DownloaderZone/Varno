@@ -127,6 +127,7 @@ impl Request<'_> {
         {
             b = b.no_proxy();
             for (http, addr) in [(true, &o.http_proxy), (false, &o.https_proxy)] {
+                let inherited = addr.is_none();
                 let Some(addr) = addr
                     .as_ref()
                     .or(o.all_proxy.as_ref())
@@ -139,7 +140,7 @@ impl Request<'_> {
                 } else {
                     Proxy::https(addr.as_str())?
                 };
-                if let Some(u) = &o.all_proxy_user {
+                if let Some(u) = o.all_proxy_user.as_ref().filter(|_| inherited) {
                     proxy = proxy.basic_auth(u, o.all_proxy_passwd.as_deref().unwrap_or(""));
                 }
                 b = b.proxy(

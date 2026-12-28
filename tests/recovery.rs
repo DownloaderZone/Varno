@@ -163,7 +163,6 @@ fn corrupt_control_file_does_not_touch_destination() {
     assert_eq!(fs::read(dir.path().join("file")).unwrap(), BODY);
 }
 
-#[cfg(unix)]
 #[test]
 fn hard_link_is_rejected() {
     let dir = tempfile::tempdir().unwrap();

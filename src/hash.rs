@@ -3,8 +3,7 @@ use anyhow::{bail, ensure, Result};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use std::{
     fs::File,
-    io::{BufReader, Read},
-    path::Path,
+    io::{BufReader, Read, Seek},
 };
 
 #[derive(Clone)]
@@ -72,9 +71,10 @@ pub(crate) struct Integrity {
 }
 
 impl Integrity {
-    pub fn verify(&self, path: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+    pub fn verify(&self, mut data: &File, cancelled: impl Fn() -> bool) -> Result<()> {
         if let Some((width, hashes)) = &self.pieces {
-            let mut file = BufReader::new(File::open(path)?);
+            data.rewind()?;
+            let mut file = BufReader::new(data);
             let n = file.get_ref().metadata()?.len().div_ceil(*width);
             ensure!(n == hashes.len() as u64, "invalid Metalink piece count");
             for (i, hash) in hashes.iter().enumerate() {
@@ -84,7 +84,8 @@ impl Integrity {
             }
         }
         if let Some(hash) = &self.whole {
-            if !hash.matches(&mut File::open(path)?, &cancelled)? {
+            data.rewind()?;
+            if !hash.matches(&mut data, &cancelled)? {
                 return Err(failure(32, format!("{} checksum failed", hash.algorithm)));
             }
         }

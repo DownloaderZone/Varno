@@ -14,12 +14,19 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
     time::Duration,
 };
 
 mod xml;
+
+const MAX_CALLS: usize = 256;
+static SOCKETS: Semaphore = Semaphore::const_new(32);
+static REQUESTS: Semaphore = Semaphore::const_new(8);
 
 const METHODS: &[&str] = &[
     "aria2.addUri",
@@ -68,7 +75,7 @@ const NOTIFICATIONS: &[&str] = &[
 #[derive(Clone)]
 struct Server {
     manager: Manager,
-    token: Arc<str>,
+    token: [u8; 32],
     defaults: Arc<Mutex<Options>>,
     session_id: Arc<str>,
 }
@@ -152,6 +159,10 @@ fn overrides(mut opts: Options, options: Option<&Value>) -> Result<Options> {
 }
 
 impl Server {
+    fn authorized(&self, token: Option<&str>) -> bool {
+        token.is_some_and(|s| bool::from(self.token.ct_eq(&Sha256::digest(s))))
+    }
+
     fn dispatch(&self, method: &str, params: &[Value], nested: bool) -> Result<Value> {
         let manager = &self.manager;
         if method == "system.multicall" {
@@ -160,7 +171,7 @@ impl Server {
                 .first()
                 .and_then(Value::as_array)
                 .context("expected method list")?;
-            ensure!(calls.len() <= 256, "too many calls");
+            ensure!(calls.len() <= MAX_CALLS, "too many calls");
             let mut replies = Vec::new();
             for c in calls {
                 let result = self.dispatch(
@@ -176,7 +187,7 @@ impl Server {
             return Ok(Value::Array(replies));
         }
         ensure!(
-            params.first().and_then(Value::as_str) == Some(self.token.as_ref()),
+            self.authorized(params.first().and_then(Value::as_str)),
             "Unauthorized"
         );
         let args = &params[1..];
@@ -448,46 +459,94 @@ impl Server {
             }
         };
         match input {
-            Value::Array(requests) => Value::Array(requests.iter().map(one).collect()),
+            Value::Array(requests) => {
+                let mut remaining = MAX_CALLS;
+                for r in &requests {
+                    let cost = if r["method"] == "system.multicall" {
+                        r["params"][0].as_array().map_or(1, |a| a.len().max(1))
+                    } else {
+                        1
+                    };
+                    if cost > remaining {
+                        return json!({"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"too many calls"}});
+                    }
+                    remaining -= cost;
+                }
+                Value::Array(requests.iter().map(one).collect())
+            }
             v => one(&v),
         }
     }
 }
 
-async fn json_rpc(AppState(s): AppState<Server>, Json(v): Json<Value>) -> Json<Value> {
-    Json(s.json(v))
+use axum::http::StatusCode;
+
+async fn json_rpc(AppState(s): AppState<Server>, Json(v): Json<Value>) -> impl IntoResponse {
+    let Ok(permit) = REQUESTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Json(s.json(v)).into_response()
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn xml_rpc(AppState(s): AppState<Server>, body: String) -> impl IntoResponse {
-    (
-        [(CONTENT_TYPE, "text/xml; charset=utf-8")],
-        xml::call(&s, &body),
-    )
+    let Ok(permit) = REQUESTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        (
+            [(CONTENT_TYPE, "text/xml; charset=utf-8")],
+            xml::call(&s, &body),
+        )
+            .into_response()
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn websocket(AppState(s): AppState<Server>, ws: WebSocketUpgrade) -> impl IntoResponse {
+    let Ok(permit) = SOCKETS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     ws.max_message_size(4 * 1024 * 1024)
-        .on_upgrade(move |socket| messages(s, socket))
+        .max_frame_size(4 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            messages(s, socket).await;
+        })
 }
 
 async fn messages(server: Server, mut socket: WebSocket) {
-    let mut events = server.manager.events();
-    let mut authenticated = false;
+    let mut events = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
+        if server.manager.stopping() || (events.is_none() && tokio::time::Instant::now() >= deadline) {
+            break;
+        }
         let response = tokio::select! {
             message = socket.recv() => match message {
                 Some(Ok(Message::Text(t))) => {
                     let value = serde_json::from_str::<Value>(&t).unwrap_or(Value::Null);
-                    if !authenticated && value["params"][0].as_str()==Some(server.token.as_ref()) {
-                        authenticated = true;
-                        events = server.manager.events();
+                    if events.is_none() && server.authorized(value["params"][0].as_str()) {
+                        events = Some(server.manager.events());
                     }
-                    server.json(value)
+                    let Ok(permit) = REQUESTS.try_acquire() else { break };
+                    let s = server.clone();
+                    let Ok(reply) = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        s.json(value)
+                    }).await else { break };
+                    reply
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => continue,
             },
-            event = events.recv(), if authenticated => match event {
+            event = async { events.as_mut().unwrap().recv().await }, if events.is_some() => match event {
                 Ok((method,gid)) => json!({"jsonrpc":"2.0","method":method,"params":[{"gid":gid}]}),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
@@ -521,7 +580,7 @@ pub fn serve(manager: Manager, port: u16, secret: String) -> Result<u8> {
             .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
             .with_state(Server {
                 manager: manager.clone(),
-                token: format!("token:{secret}").into(),
+                token: Sha256::digest(format!("token:{secret}")).into(),
                 defaults: Arc::new(Mutex::new(manager.opts().clone())),
                 session_id: hex::encode(random).into(),
             });
@@ -551,10 +610,20 @@ mod tests {
         let options = Options::try_parse_from(["aria2c", "--no-conf"]).unwrap();
         Server {
             manager: Manager::new(options.clone()),
-            token: "token:fixture".into(),
+            token: Sha256::digest("token:fixture").into(),
             defaults: Arc::new(Mutex::new(options)),
             session_id: "fixture".into(),
         }
+    }
+
+    #[test]
+    fn reject_oversized_batch_before_dispatch() {
+        let s = server();
+        let add = json!({"method":"aria2.addUri","params":["token:fixture",["https://example.org/x"]]});
+        let many = vec![json!({}); MAX_CALLS];
+        let batch = json!([add, {"method":"system.multicall","params":[many]}]);
+        assert!(s.json(batch)["error"].is_object());
+        assert!(s.manager.entries().is_empty());
     }
 
     #[test]

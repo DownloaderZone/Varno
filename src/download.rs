@@ -10,8 +10,8 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -68,25 +68,76 @@ fn numbered(path: &Path, index: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[cfg(unix)]
+fn check_output(file: &File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let named = path.symlink_metadata()?;
+    ensure!(opened.nlink() == 1, "refusing hard-linked output");
+    ensure!(
+        opened.dev() == named.dev() && opened.ino() == named.ino(),
+        "output path changed"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_output(file: &File, _: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    ensure!(
+        file.metadata()?.file_attributes() & 0x400 == 0,
+        "refusing reparse point"
+    );
+    ensure!(
+        winapi_util::file::information(file)?.number_of_links() == 1,
+        "refusing hard-linked output"
+    );
+    Ok(())
+}
+
 fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
     let opt = &entry.job.options;
     fs::create_dir_all(&opt.dir)?;
     let root = opt.dir.canonicalize()?;
     let parent = path.parent().context("missing directory")?;
-    let mut current = root.clone();
+    #[cfg(unix)]
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    #[cfg(unix)]
+    let mut directory = File::open(&root)?;
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    let (mut current, mut parents) = (root.clone(), Vec::new());
     for part in parent.strip_prefix(&opt.dir)?.components() {
-        current.push(part);
-        if !current.exists() {
-            if let Err(err) = fs::create_dir(&current) {
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(err.into());
-                }
+        let std::path::Component::Normal(name) = part else {
+            return Err(failure(13, "invalid directory"));
+        };
+        #[cfg(unix)]
+        {
+            if let Err(e) = mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
+                ensure!(e == rustix::io::Errno::EXIST, "mkdir: {e}");
             }
+            let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            directory = openat(&directory, name, flags, Mode::empty())?.into();
         }
-        ensure!(
-            !current.is_symlink() && current.canonicalize()?.starts_with(&root),
-            "destination outside output directory"
-        );
+        #[cfg(windows)]
+        {
+            current.push(name);
+            if let Err(e) = fs::create_dir(&current) {
+                ensure!(e.kind() == io::ErrorKind::AlreadyExists, "mkdir: {e}");
+            }
+            // Open the directory itself and deny deletion during descent.
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x02200000)
+                .open(&current)?;
+            ensure!(
+                handle.metadata()?.file_attributes() & 0x400 == 0,
+                "refusing reparse point"
+            );
+            parents.push(handle);
+        }
     }
     for n in 0..=9999 {
         let dest = if n == 0 {
@@ -106,23 +157,31 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
         if n != 0 && ctrl.exists() {
             continue;
         }
-        let mut open = OpenOptions::new();
-        open.read(true).write(true);
-        if resume || (n == 0 && opt.allow_overwrite) {
-            open.create(true);
-        } else {
-            open.create_new(true);
-        }
-        match open.open(&dest) {
+        let exclusive = !(resume || (n == 0 && opt.allow_overwrite));
+        #[cfg(unix)]
+        let opened: io::Result<File> = {
+            let mut flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            flags.set(OFlags::EXCL, exclusive);
+            let name = dest.file_name().context("missing filename")?;
+            openat(&directory, name, flags, Mode::from_raw_mode(0o666))
+                .map(File::from)
+                .map_err(Into::into)
+        };
+        #[cfg(windows)]
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .create_new(exclusive)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(&dest);
+        match opened {
             Ok(file) => {
                 file.try_lock_exclusive()
                     .map_err(|_| failure(11, "destination in use"))?;
                 ensure!(file.metadata()?.is_file(), "expected a regular file");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    ensure!(file.metadata()?.nlink() == 1, "refusing hard-linked output");
-                }
+                check_output(&file, &dest)?;
                 return Ok((dest, file, resume));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && opt.auto_file_renaming => {
@@ -144,8 +203,8 @@ struct At<'a> {
 
 // Rebuild progress from the on-disk bytes instead of trusting file length
 // when a manifest supplies independent piece hashes.
-fn check_existing(entry: &Entry, path: &Path, control: &mut Control) -> Result<()> {
-    let mut data = File::open(path)?;
+fn check_existing(entry: &Entry, mut data: &File, control: &mut Control) -> Result<()> {
+    data.rewind()?;
     let existing = data.metadata()?.len();
     control.reset();
     if let Some((width, hashes)) = &entry.job.integrity.pieces {
@@ -535,13 +594,13 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         );
     }
     let verify = existing > 0
-        && opts.check_integrity
+        && (opts.check_integrity || (!ctrl.exists() && job.integrity.pieces.is_some()))
         && total.is_some()
         && (job.integrity.pieces.is_some() || job.integrity.whole.is_some());
     let mut prefix = 0;
     let mut control = if verify {
         let mut c = Control::new(width, total.unwrap(), identity)?;
-        check_existing(entry, &path, &mut c)?;
+        check_existing(entry, &file, &mut c)?;
         c
     } else if resume && ctrl.exists() {
         let mut saved = Control::load(
@@ -550,7 +609,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             existing,
             identity,
         )?;
-        if !has_digest && (!saved.identified || meta.etag.is_none()) {
+        if !saved.identified || (!has_digest && meta.etag.is_none()) {
             saved.reset();
         }
         saved
@@ -672,23 +731,33 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             tx.file.set_len(total)?;
         }
     }
-    tx.file.sync_all()?;
-    let verification = job
-        .integrity
-        .verify(&path, || entry.cancelled())
-        .and_then(|()| {
-            if let Some(hash) = http_digest {
-                if !hash.matches(&mut File::open(&path)?, &|| entry.cancelled())? {
-                    return Err(failure(32, "HTTP digest mismatch"));
-                }
+    let verify_file = |tx: &Transfer<'_>| -> Result<()> {
+        tx.file.sync_all()?;
+        job.integrity.verify(&tx.file, || entry.cancelled())?;
+        if let Some(hash) = &http_digest {
+            let mut data = &tx.file;
+            data.rewind()?;
+            if !hash.matches(&mut data, &|| entry.cancelled())? {
+                return Err(failure(32, "HTTP digest mismatch"));
             }
-            Ok(())
-        });
+        }
+        Ok(())
+    };
+    let mut verification = verify_file(&tx);
+    if prefix > 0 && verification.as_ref().is_err_and(|e| exit_code(e) == 32) {
+        // A bare prefix was provisional. Retry once without relying on it.
+        tx.control.lock().reset();
+        tx.checkpoint(true)?;
+        tx.prefix = 0;
+        tx.lanes = 1;
+        tx.run_lanes(&order, false, &mut easy)?;
+        verification = verify_file(&tx);
+    }
     if let Err(e) = verification {
         if exit_code(&e) == 32 {
             if job.integrity.pieces.is_some() && total.is_some() {
                 let mut c = tx.control.lock();
-                check_existing(entry, &path, &mut c)?;
+                check_existing(entry, &tx.file, &mut c)?;
                 if c.completed() == c.total {
                     c.reset();
                 }
@@ -699,6 +768,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         tx.checkpoint(true)?;
         return Err(e);
     }
+    check_output(&tx.file, &path)?;
     if total.is_some() {
         fs::remove_file(&tx.sidecar)?;
     }

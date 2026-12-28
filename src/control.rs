@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -40,6 +41,15 @@ pub(crate) struct Control {
     last: Instant,
 }
 
+static BITMAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+const BUDGET: usize = 64 << 20;
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        BITMAP_BYTES.fetch_sub(self.bits.len(), Relaxed);
+    }
+}
+
 impl Control {
     pub fn new(width: u64, total: u64, identity: [u8; 32]) -> Result<Self> {
         ensure!(
@@ -48,15 +58,25 @@ impl Control {
         );
         let bytes = total.div_ceil(width).div_ceil(8);
         ensure!(
-            bytes <= 64 * 1024 * 1024,
+            bytes <= 8 * 1024 * 1024,
             "too many pieces; increase --piece-length"
         );
+        let bytes = bytes as usize;
+        BITMAP_BYTES
+            .fetch_update(Relaxed, Relaxed, |n| (n + bytes <= BUDGET).then_some(n + bytes))
+            .map_err(|_| failure(1, "checkpoint memory budget exhausted"))?;
+        let mut bits = Vec::new();
+        if let Err(e) = bits.try_reserve_exact(bytes) {
+            BITMAP_BYTES.fetch_sub(bytes, Relaxed);
+            return Err(e.into());
+        }
+        bits.resize(bytes, 0);
         Ok(Self {
             width,
             total,
             identity,
             identified: false,
-            bits: vec![0; bytes as usize],
+            bits,
             last: Instant::now(),
         })
     }
@@ -181,6 +201,11 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_oversized_bitmap_before_allocation() {
+        assert!(Control::new(1, (64 << 20) + 1, [0; 32]).is_err());
+    }
 
     #[test]
     fn cpp_control_file() {
