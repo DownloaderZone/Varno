@@ -14,7 +14,7 @@ resume interrupted transfers, verify checksums and manage a queue over RPC.
 With current stable Rust and a C toolchain installed:
 
 ```sh
-git clone https://github.com/DownloaderZone/aria2.git varno
+git clone https://github.com/DownloaderZone/Varno.git varno
 cd varno
 cargo build --release --locked
 target/release/varno --version
