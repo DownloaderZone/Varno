@@ -10,6 +10,9 @@ import threading
 
 binary = Path(sys.argv[1]).resolve()
 assert sys.platform == "linux"
+# Wine maps Windows descriptors onto a Unix filesystem. Restrict the host's
+# initial permissions as well as checking the Windows DACL from Varno.
+os.umask(0o077)
 cmd = ["/usr/lib/wine/wine64", binary, "--no-conf", "--no-netrc", "--no-proxy=*", "-m1"]
 subprocess.run([*cmd, "--version"], check=True, timeout=90)
 
@@ -42,5 +45,5 @@ with tempfile.TemporaryDirectory() as folder:
                 assert path.read_bytes() == b"previous"
             else:
                 assert path.read_bytes() != b"previous"
-                assert path.stat().st_mode & 0o077 == 0
+                assert path.stat().st_mode & 0o077 == 0, (name, oct(path.stat().st_mode))
         server.shutdown()
