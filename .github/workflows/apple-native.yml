@@ -1,0 +1,36 @@
+name: Apple Silicon native validation
+on:
+  push:
+    branches: [apple-native-16b0a24e]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify native environment
+        run: |
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          rustup update stable --no-self-update
+          rustc +stable -vV | grep 'host: aarch64-apple-darwin'
+      - name: Verify and extract rehearsed ARM64 package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52334078953 -n macos-arm64 -D "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          echo "2e8a2ce942f3ec985dc383dc333d118f724938f809d751dc353ef48cbaa01c41  varno-macos-arm64.tar.gz" | shasum -a 256 -c -
+          tar xzf varno-macos-arm64.tar.gz
+          lipo varno -verify_arch arm64
+          ./varno --version
+          ./aria2c --version
+      - run: cargo +stable test --locked --all-targets --all-features
+      - name: Packaged resume, permissions and ten-minute RPC stress test
+        run: python3 tests/linux_recovery.py "$RUNNER_TEMP/package/varno" 600
