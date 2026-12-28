@@ -15,12 +15,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
 use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
     time::Duration,
 };
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 mod xml;
 
@@ -522,10 +522,12 @@ async fn websocket(AppState(s): AppState<Server>, ws: WebSocketUpgrade) -> impl 
 }
 
 async fn messages(server: Server, mut socket: WebSocket) {
-    let mut events = None;
+    let mut events: Option<tokio::sync::broadcast::Receiver<(&str, String)>> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if server.manager.stopping() || (events.is_none() && tokio::time::Instant::now() >= deadline) {
+        if server.manager.stopping()
+            || (events.is_none() && tokio::time::Instant::now() >= deadline)
+        {
             break;
         }
         let response = tokio::select! {
@@ -619,7 +621,8 @@ mod tests {
     #[test]
     fn reject_oversized_batch_before_dispatch() {
         let s = server();
-        let add = json!({"method":"aria2.addUri","params":["token:fixture",["https://example.org/x"]]});
+        let add =
+            json!({"method":"aria2.addUri","params":["token:fixture",["https://example.org/x"]]});
         let many = vec![json!({}); MAX_CALLS];
         let batch = json!([add, {"method":"system.multicall","params":[many]}]);
         assert!(s.json(batch)["error"].is_object());

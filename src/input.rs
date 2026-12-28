@@ -32,12 +32,22 @@ pub(crate) fn valid_url(u: &Url) -> Result<()> {
 
 pub(crate) fn clean_name(name: &str) -> Result<&str> {
     for part in name.split('/') {
-        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        let device = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
         ensure!(
             !part.is_empty()
                 && !part.ends_with(['.', ' '])
-                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+                && !matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
                 && !device.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n)),
             "invalid filename component"
         );

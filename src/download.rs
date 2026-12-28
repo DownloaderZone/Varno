@@ -262,6 +262,7 @@ struct Transfer<'a> {
     sources: Vec<Url>,
     lanes: usize,
     interrupted: AtomicBool,
+    failed_source: Mutex<Option<usize>>,
 }
 
 impl Transfer<'_> {
@@ -406,6 +407,10 @@ impl Transfer<'_> {
                 Ok(()) => attempts = 0,
                 Err(err) => {
                     attempts += 1;
+                    if ranges && sources.iter().any(|&i| i != source) && !self.cancelled() {
+                        self.failed_source.lock().get_or_insert(source);
+                        return Err(err);
+                    }
                     if self.cancelled()
                         || matches!(exit_code(&err), 7 | 8 | 9 | 17 | 32)
                         || (opts.max_tries != 0 && attempts >= opts.max_tries)
@@ -694,6 +699,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         lanes,
         sources: urls,
         interrupted: AtomicBool::new(false),
+        failed_source: Mutex::new(None),
     };
     if Some(completed) != total || total == Some(0) {
         let mut result = tx.run_lanes(
@@ -701,6 +707,25 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             ranges,
             &mut easy,
         );
+        // After all writers have joined, retry only missing ranges on another
+        // mirror. One lane keeps the original per-host connection cap intact.
+        let failed = tx.failed_source.lock().take();
+        if ranges && has_digest && opts.max_tries != 1 {
+            for &source in &order {
+                let retry = result
+                    .as_ref()
+                    .is_err_and(|e| matches!(exit_code(e), 2 | 3 | 6 | 8 | 22 | 24 | 29));
+                if entry.cancelled() || !retry {
+                    break;
+                }
+                if failed == Some(source) || order.len() == 1 {
+                    continue;
+                }
+                tx.lanes = 1;
+                tx.interrupted.store(false, Relaxed);
+                result = tx.run_lanes(&[source], true, &mut easy);
+            }
+        }
         if ranges
             && completed == 0
             && !entry.cancelled()

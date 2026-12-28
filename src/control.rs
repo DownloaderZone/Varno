@@ -63,7 +63,9 @@ impl Control {
         );
         let bytes = bytes as usize;
         BITMAP_BYTES
-            .fetch_update(Relaxed, Relaxed, |n| (n + bytes <= BUDGET).then_some(n + bytes))
+            .try_update(Relaxed, Relaxed, |n| {
+                (n + bytes <= BUDGET).then_some(n + bytes)
+            })
             .map_err(|_| failure(1, "checkpoint memory budget exhausted"))?;
         let mut bits = Vec::new();
         if let Err(e) = bits.try_reserve_exact(bytes) {

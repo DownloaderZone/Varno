@@ -168,6 +168,27 @@ fn resume_and_preserve_original_name_collision() {
 }
 
 #[test]
+fn bare_resume_repairs_bad_prefix_after_checksum_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Fixture::new(false);
+    let mut opts = server.options(&dir);
+    opts.resume = true;
+    opts.checksum = Some(format!("sha-256={:x}", Sha256::digest(DATA)));
+    fs::write(dir.path().join("file"), b"wrong").unwrap();
+    assert_eq!(run(opts), 0);
+    assert_eq!(fs::read(dir.path().join("file")).unwrap(), DATA);
+}
+
+#[test]
+fn reject_ambiguous_output_names() {
+    for name in ["COM1.txt", "sub/nUl", "trailing.", "file\u{202e}txt"] {
+        let args = ["varno", "-o", name, "https://example.org/x"];
+        let opts = Options::try_parse_from(args).unwrap();
+        assert!(jobs(&opts).is_err());
+    }
+}
+
+#[test]
 fn checksum_failure_is_not_success() {
     let dir = tempfile::tempdir().unwrap();
     let server = Fixture::new(false);

@@ -448,7 +448,10 @@ impl Manager {
                     if i > 0 {
                         write!(file, "\t")?;
                     }
-                    write!(file, "{u}")?;
+                    let mut saved = u.clone();
+                    let _ = saved.set_password(None);
+                    let _ = saved.set_username("");
+                    write!(file, "{saved}")?;
                 }
                 writeln!(file, "\n  dir={dir}\n  out={name}\n  continue=true")?;
                 if let Some(hash) = &e.job.integrity.whole {
