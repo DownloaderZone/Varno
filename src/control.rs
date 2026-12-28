@@ -41,7 +41,12 @@ fn atomic_write(
     };
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    let saved = temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(windows)]
+    if private {
+        active_rpc_key_acl::check_key_file_acl(&saved).map_err(anyhow::Error::msg)?;
+    }
+    drop(saved);
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())

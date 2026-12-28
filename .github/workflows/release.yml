@@ -6,6 +6,10 @@ on:
         description: Publish after verification and approval (master only)
         type: boolean
         default: false
+      linux_runners_only:
+        description: Rehearse Linux and Windows packages only (cannot publish)
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [master, hardening]
@@ -48,14 +52,10 @@ jobs:
     needs: check
     strategy:
       matrix:
-        include:
-          - os: ubuntu-24.04
-            arch: linux-amd64
-          - os: ubuntu-24.04-arm
-            arch: linux-arm64
-          - os: macos-26
-            arch: macos-arm64
+        os: ${{ fromJSON(inputs.linux_runners_only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26"]') }}
     runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.os == 'ubuntu-24.04' && 'linux-amd64' || matrix.os == 'ubuntu-24.04-arm' && 'linux-arm64' || 'macos-arm64' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -63,18 +63,18 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --release --bin varno
       - name: Sustained RPC and download test
-        if: matrix.arch == 'linux-amd64'
+        if: matrix.os == 'ubuntu-24.04'
         timeout-minutes: 15
         run: python3 tests/linux_recovery.py target/release/varno 600
       - name: Package binary
         run: |
           cp target/release/varno varno
           ln -s varno aria2c
-          tar czf varno-${{ matrix.arch }}.tar.gz varno aria2c README.md docs/benchmarks.svg COPYING AUTHORS
+          tar czf "varno-$ARCH.tar.gz" varno aria2c README.md docs/benchmarks.svg COPYING AUTHORS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: ${{ matrix.arch }}
-          path: varno-${{ matrix.arch }}.tar.gz
+          name: ${{ env.ARCH }}
+          path: varno-${{ env.ARCH }}.tar.gz
           if-no-files-found: error
 
   windows:
@@ -139,7 +139,7 @@ jobs:
           sha256sum --check --strict SHA256SUMS
 
   publish:
-    if: inputs.publish && github.ref == 'refs/heads/master'
+    if: inputs.publish && !inputs.linux_runners_only && github.ref == 'refs/heads/master'
     needs: [provenance, verify]
     runs-on: ubuntu-24.04
     environment: release
