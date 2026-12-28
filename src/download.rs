@@ -1,5 +1,5 @@
 use crate::{
-    control::{sidecar, Control},
+    control::{sidecar, Checkpoint, Control},
     exit_code, failure,
     manager::{Entry, Manager},
     network::{Client, Metadata, Request},
@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::{self, BufWriter, Read, Seek, Write},
     ops::Range,
     path::{Path, PathBuf},
@@ -75,7 +75,11 @@ fn numbered(path: &Path, index: usize) -> PathBuf {
 fn check_output(file: &File, path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let opened = file.metadata()?;
-    let named = path.symlink_metadata()?;
+    let parent = pin_directory(path.parent().context("missing parent")?, false)?;
+    let name = path.file_name().context("missing filename")?;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let named = rustix::fs::openat(parent, name, flags, rustix::fs::Mode::empty())?;
+    let named = File::from(named).metadata()?;
     ensure!(opened.nlink() == 1, "refusing hard-linked output");
     ensure!(
         opened.dev() == named.dev() && opened.ino() == named.ino(),
@@ -85,79 +89,122 @@ fn check_output(file: &File, path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn check_output(file: &File, _: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
+fn check_output(file: &File, path: &Path) -> Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use winapi_util::file::information;
     ensure!(
         file.metadata()?.file_attributes() & 0x400 == 0,
         "refusing reparse point"
     );
+    let info = information(file)?;
+    ensure!(info.number_of_links() == 1, "refusing hard-linked output");
+    let named = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x00200000)
+        .open(path)?;
+    let current = information(&named)?;
     ensure!(
-        winapi_util::file::information(file)?.number_of_links() == 1,
-        "refusing hard-linked output"
+        named.metadata()?.file_attributes() & 0x400 == 0
+            && current.volume_serial_number() == info.volume_serial_number()
+            && current.file_index() == info.file_index(),
+        "output path changed"
     );
     Ok(())
 }
 
-fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
-    let opt = &entry.job.options;
-    fs::create_dir_all(&opt.dir)?;
-    let root = opt.dir.canonicalize()?;
-    let parent = path.parent().context("missing directory")?;
-    #[cfg(unix)]
+#[cfg(unix)]
+fn pin_directory(parent: &Path, create: bool) -> Result<File> {
     use rustix::fs::{mkdirat, openat, Mode, OFlags};
-    #[cfg(unix)]
-    let mut directory = File::open(&root)?;
-    #[cfg(windows)]
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    #[cfg(windows)]
-    let (mut current, mut parents) = (root.clone(), Vec::new());
-    for part in parent.strip_prefix(&opt.dir)?.components() {
-        let std::path::Component::Normal(name) = part else {
-            return Err(failure(13, "invalid directory"));
+    use std::path::Component;
+    // macOS uses immutable system aliases for its temporary directories.
+    #[cfg(target_os = "macos")]
+    let normalized = ["var", "tmp", "etc"].iter().find_map(|name| {
+        parent
+            .strip_prefix(format!("/{name}"))
+            .ok()
+            .map(|rest| Path::new("/private").join(name).join(rest))
+    });
+    #[cfg(target_os = "macos")]
+    let parent = normalized.as_deref().unwrap_or(parent);
+    let mut directory = File::open(if parent.is_absolute() { "/" } else { "." })?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for part in parent.components() {
+        if matches!(part, Component::RootDir | Component::CurDir) {
+            continue;
+        }
+        let name = part.as_os_str();
+        let next = match openat(&directory, name, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) if create && matches!(part, Component::Normal(_)) => {
+                if let Err(e) = mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
+                    ensure!(e == rustix::io::Errno::EXIST, "mkdir: {e}");
+                }
+                openat(&directory, name, flags, Mode::empty())?
+            }
+            result => result?,
         };
-        #[cfg(unix)]
-        {
-            if let Err(e) = mkdirat(&directory, name, Mode::from_raw_mode(0o777)) {
-                ensure!(e == rustix::io::Errno::EXIST, "mkdir: {e}");
-            }
-            let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            directory = openat(&directory, name, flags, Mode::empty())?.into();
-        }
-        #[cfg(windows)]
-        {
-            current.push(name);
-            if let Err(e) = fs::create_dir(&current) {
-                ensure!(e.kind() == io::ErrorKind::AlreadyExists, "mkdir: {e}");
-            }
-            // Open the directory itself and deny deletion during descent.
-            let handle = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(3)
-                .custom_flags(0x02200000)
-                .open(&current)?;
-            ensure!(
-                handle.metadata()?.file_attributes() & 0x400 == 0,
-                "refusing reparse point"
-            );
-            parents.push(handle);
-        }
+        directory = next.into();
     }
+    Ok(directory)
+}
+
+#[cfg(windows)]
+fn pin_directory(parent: &Path) -> Result<Vec<File>> {
+    use std::fs;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut parents = Vec::new();
+    let mut current = PathBuf::new();
+    for part in std::path::absolute(parent)?.components() {
+        current.push(part);
+        if !matches!(part, std::path::Component::Normal(_)) {
+            continue;
+        }
+        if let Err(e) = fs::create_dir(&current) {
+            ensure!(e.kind() == io::ErrorKind::AlreadyExists, "mkdir: {e}");
+        }
+        // Deny deletion throughout the download, including checkpoint updates.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(0x80)
+            .share_mode(3)
+            .custom_flags(0x02200000)
+            .open(&current)?;
+        let meta = handle.metadata()?;
+        ensure!(
+            meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+            "invalid output directory"
+        );
+        parents.push(handle);
+    }
+    Ok(parents)
+}
+
+fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool, Checkpoint)> {
+    #[cfg(unix)]
+    use rustix::fs::{openat, Mode, OFlags};
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    let opt = &entry.job.options;
+    let parent = path.parent().context("missing directory")?;
+    parent.strip_prefix(&opt.dir)?;
+    let mut checkpoint = Checkpoint {
+        path: sidecar(path),
+        #[cfg(unix)]
+        directory: pin_directory(parent, true)?,
+        #[cfg(windows)]
+        _parents: pin_directory(parent)?,
+    };
     for n in 0..=9999 {
         let dest = if n == 0 {
             path.to_owned()
         } else {
             numbered(path, n)
         };
-        let ctrl = sidecar(&dest);
-        ensure!(
-            !dest.is_symlink() && !ctrl.is_symlink() && (!ctrl.exists() || ctrl.is_file()),
-            "invalid destination or progress file"
-        );
+        checkpoint.path = sidecar(&dest);
+        let saved = checkpoint.exists()?;
         let verify = opt.check_integrity
             && (entry.job.integrity.whole.is_some() || entry.job.integrity.pieces.is_some());
-        let resume =
-            n == 0 && (opt.resume || ctrl.exists() || verify || entry.completed.load(Relaxed) > 0);
-        if n != 0 && ctrl.exists() {
+        let resume = n == 0 && (opt.resume || saved || verify || entry.completed.load(Relaxed) > 0);
+        if n != 0 && saved {
             continue;
         }
         let exclusive = !(resume || (n == 0 && opt.allow_overwrite));
@@ -166,12 +213,12 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
             let mut flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             flags.set(OFlags::EXCL, exclusive);
             let name = dest.file_name().context("missing filename")?;
-            openat(&directory, name, flags, Mode::from_raw_mode(0o666))
+            openat(&checkpoint.directory, name, flags, Mode::from_raw_mode(0o666))
                 .map(File::from)
                 .map_err(Into::into)
         };
         #[cfg(windows)]
-        let opened = fs::OpenOptions::new()
+        let opened = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -185,7 +232,7 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
                     .map_err(|_| failure(11, "destination in use"))?;
                 ensure!(file.metadata()?.is_file(), "expected a regular file");
                 check_output(&file, &dest)?;
-                return Ok((dest, file, resume));
+                return Ok((dest, file, resume, checkpoint));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && opt.auto_file_renaming => {
                 continue
@@ -256,7 +303,7 @@ struct Transfer<'a> {
     entry: &'a Entry,
     file: File,
     control: Mutex<Control>,
-    sidecar: PathBuf,
+    sidecar: Checkpoint,
     total: Option<u64>,
     width: u64,
     prefix: u64,
@@ -564,9 +611,9 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             path.set_file_name(name);
         }
     }
-    let (path, file, resume) = open(entry, &path)?;
+    let (path, file, resume, ctrl) = open(entry, &path)?;
     entry.status.lock().path = path.clone();
-    let ctrl = sidecar(&path);
+    let saved_progress = ctrl.exists()?;
     let existing = file.metadata()?.len();
     let identity = Sha256::digest(format!(
         "{}\n{}",
@@ -581,7 +628,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         .map_or(opts.piece_length, |(n, _)| *n);
     let has_digest =
         job.integrity.pieces.is_some() || job.integrity.whole.is_some() || http_digest.is_some();
-    if resume && existing > 0 && !ctrl.exists() && !has_digest {
+    if resume && existing > 0 && !saved_progress && !has_digest {
         if total.is_some_and(|n| existing > n) {
             return Err(failure(8, "existing file is larger than remote file"));
         }
@@ -603,7 +650,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         return check_output(&file, &path);
     }
     let verify = existing > 0
-        && (opts.check_integrity || (!ctrl.exists() && job.integrity.pieces.is_some()))
+        && (opts.check_integrity || (!saved_progress && job.integrity.pieces.is_some()))
         && total.is_some()
         && (job.integrity.pieces.is_some() || job.integrity.whole.is_some());
     let mut prefix = 0;
@@ -611,8 +658,8 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         let mut c = Control::new(width, total.unwrap(), identity)?;
         check_existing(entry, &file, &mut c)?;
         c
-    } else if resume && ctrl.exists() {
-        let mut saved = Control::load(
+    } else if resume && saved_progress {
+        let mut saved = Control::restore(
             &ctrl,
             total.context("cannot resume without length")?,
             existing,
@@ -799,7 +846,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
     }
     check_output(&tx.file, &path)?;
     if total.is_some() {
-        fs::remove_file(&tx.sidecar)?;
+        tx.sidecar.remove()?;
     }
     Ok(())
 }

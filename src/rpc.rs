@@ -223,13 +223,7 @@ impl Server {
                     .get(2)
                     .map(|v| v.as_u64().context("invalid queue position"))
                     .transpose()?;
-                let ids = jobs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, job)| {
-                        manager.enqueue(job, position.map(|n| (n as usize).saturating_add(i)))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let ids = manager.enqueue_many(jobs, position.map(|n| n as usize))?;
                 Ok(json!(ids))
             }
             "aria2.tellStatus" | "aria2.getFiles" | "aria2.getUris" => {

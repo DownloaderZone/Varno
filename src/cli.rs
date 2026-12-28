@@ -33,15 +33,15 @@ fn detach() -> Result<bool> {
 
 fn run() -> Result<u8> {
     let mut opts = Options::load()?;
-    let secret = opts
-        .rpc_secret
-        .take()
-        .or_else(|| std::env::var("VARNO_RPC_SECRET").ok())
-        .or_else(|| std::env::var("ARIA2_RPC_SECRET").ok());
+    let secret = std::env::var("VARNO_RPC_SECRET")
+        .ok()
+        .or_else(|| std::env::var("ARIA2_RPC_SECRET").ok())
+        .or_else(|| opts.rpc_secret.take());
+    opts.rpc_secret = None;
     if opts.enable_rpc {
         ensure!(
             secret.as_ref().is_some_and(|s| !s.is_empty()),
-            "set VARNO_RPC_SECRET or --rpc-secret to enable RPC"
+            "set VARNO_RPC_SECRET to enable RPC"
         );
     }
     #[cfg(unix)]

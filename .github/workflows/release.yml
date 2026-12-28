@@ -66,6 +66,13 @@ jobs:
         run: |
           cargo +stable build --locked --release --bin varno
           cp target/release/varno varno
+      - name: Native ARM64 runtime validation
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          test "$(uname -m)" = aarch64
+          cargo +stable test --locked --all-targets --all-features
+          python3 tests/linux_recovery.py target/release/varno 3
+          bash tests/sftp.sh target/release/varno
       - name: Build and inspect Apple Silicon executable on Intel macOS
         if: runner.os == 'macOS'
         run: |
@@ -115,7 +122,14 @@ jobs:
           version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           git archive --prefix="varno-$version/" -o "dist/varno-$version.tar.gz" HEAD
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          if [[ "${{ inputs.publish }}" == "true" ]]; then
+            # Cross-compiled artifacts remain available only as CI previews.
+            mkdir stable
+            mv "dist/varno-$version.tar.gz" dist/varno-linux-{amd64,arm64}.tar.gz stable/
+            mv dist previews
+            mv stable dist
+          fi
+          (cd dist && shopt -s nullglob && sha256sum *.tar.gz *.zip > SHA256SUMS)
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-path: dist/*
@@ -172,4 +186,6 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$GITHUB_SHA"
           sha256sum --check --strict SHA256SUMS
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes ./*
+          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz)
+          sha256sum "${files[@]}" | diff -u SHA256SUMS -
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes SHA256SUMS "${files[@]}"

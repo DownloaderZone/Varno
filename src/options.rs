@@ -164,8 +164,10 @@ pub struct Options {
     pub daemon: bool,
     #[arg(long, default_value_t = 6800)]
     pub rpc_listen_port: u16,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub rpc_secret: Option<String>,
+    #[arg(long, default_value_t = 10000)]
+    pub max_pending_downloads: usize,
     #[arg(long, default_value_t = 1000)]
     pub max_download_result: usize,
 }
@@ -174,6 +176,9 @@ impl Options {
     pub fn load() -> Result<Self> {
         let args: Vec<OsString> = env::args_os().collect();
         let initial = Self::parse_from(&args);
+        if initial.rpc_secret.is_some() {
+            eprintln!("warning: --rpc-secret is deprecated; use VARNO_RPC_SECRET instead");
+        }
         if initial.no_conf {
             return Ok(initial);
         }

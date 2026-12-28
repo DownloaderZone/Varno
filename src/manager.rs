@@ -232,8 +232,32 @@ impl Manager {
     }
 
     pub(crate) fn enqueue(&self, job: Job, position: Option<usize>) -> Result<String> {
+        self.enqueue_many(vec![job], position)
+            .map(|mut ids| ids.remove(0))
+    }
+
+    pub(crate) fn enqueue_many(
+        &self,
+        jobs: Vec<Job>,
+        position: Option<usize>,
+    ) -> Result<Vec<String>> {
         let mut q = self.0.queue.lock();
         ensure!(!self.stopping(), "session shutting down");
+        let pending = q.entries.len().saturating_sub(q.history.len());
+        ensure!(
+            jobs.len() <= self.opts().max_pending_downloads.saturating_sub(pending),
+            "download queue full"
+        );
+        let mut ids = Vec::with_capacity(jobs.len());
+        for (i, job) in jobs.into_iter().enumerate() {
+            let pos = position.map(|n| n.saturating_add(i));
+            ids.push(Self::insert(&mut q, job, pos));
+        }
+        self.0.wake.notify_all();
+        Ok(ids)
+    }
+
+    fn insert(q: &mut Queue, job: Job, position: Option<usize>) -> String {
         let id = format!("{:016x}", q.next);
         q.next += 1;
         let status = Status {
@@ -257,8 +281,7 @@ impl Manager {
         q.entries.insert(id.clone(), entry.clone());
         let index = position.unwrap_or(q.waiting.len()).min(q.waiting.len());
         q.waiting.insert(index, entry);
-        self.0.wake.notify_all();
-        Ok(id)
+        id
     }
 
     pub(crate) fn entries(&self) -> Vec<Arc<Entry>> {

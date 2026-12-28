@@ -16,6 +16,96 @@ pub(crate) fn sidecar(path: &Path) -> PathBuf {
     name.into()
 }
 
+pub(crate) struct Checkpoint {
+    pub path: PathBuf,
+    #[cfg(unix)]
+    pub directory: File,
+    #[cfg(windows)]
+    pub _parents: Vec<File>,
+}
+
+impl Checkpoint {
+    #[cfg(unix)]
+    fn name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().expect("checkpoint filename")
+    }
+
+    fn read(&self) -> Result<File> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{openat, Mode, OFlags};
+            let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            let fd = openat(&self.directory, self.name(), flags, Mode::empty());
+            File::from(fd.map_err(std::io::Error::from)?)
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x00200000)
+                .open(&self.path)?;
+            ensure!(
+                file.metadata()?.file_attributes() & 0x400 == 0,
+                "reparse point"
+            );
+            file
+        };
+        ensure!(file.metadata()?.is_file(), "invalid progress file");
+        Ok(file)
+    }
+
+    pub fn exists(&self) -> Result<bool> {
+        match self.read() {
+            Ok(_) => Ok(true),
+            Err(e) => match e.downcast_ref::<std::io::Error>() {
+                Some(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                _ => Err(e),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    fn write(&self, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+        let dir = &self.directory;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)?;
+        let tmp = format!(".varno-{}", hex::encode(nonce));
+        let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC;
+        let mut file = File::from(openat(dir, &tmp, flags, Mode::from_raw_mode(0o600))?);
+        let result = (|| -> Result<()> {
+            write(&mut file)?;
+            file.sync_all()?;
+            renameat(dir, &tmp, dir, self.name())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unlinkat(dir, &tmp, AtFlags::empty());
+        }
+        result?;
+        dir.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn write(&self, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+        atomic_write(&self.path, false, write)
+    }
+
+    pub fn remove(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{unlinkat, AtFlags};
+            unlinkat(&self.directory, self.name(), AtFlags::empty())?;
+            self.directory.sync_all()?;
+        }
+        #[cfg(windows)]
+        std::fs::remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
 pub(crate) fn private_write(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -44,11 +134,27 @@ fn atomic_write(
     let saved = temp.persist(path).map_err(|e| e.error)?;
     #[cfg(windows)]
     if private {
-        active_rpc_key_acl::check_key_file_acl(&saved).map_err(anyhow::Error::msg)?;
+        confirm_private(path, &saved, active_rpc_key_acl::check_key_file_acl)?;
     }
     drop(saved);
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn confirm_private(
+    path: &Path,
+    saved: &File,
+    check: impl FnOnce(&File) -> Result<(), String>,
+) -> Result<()> {
+    if let Err(reason) = check(saved) {
+        // Erase through the same open handle even if the name was moved.
+        saved.set_len(0)?;
+        saved.sync_all()?;
+        std::fs::remove_file(path).context("cannot remove unverified private file")?;
+        anyhow::bail!("private file ACL rejected: {reason}");
+    }
     Ok(())
 }
 
@@ -130,8 +236,21 @@ impl Control {
         })
     }
 
-    pub fn load(path: &Path, total: u64, existing: u64, identity: [u8; 32]) -> Result<Self> {
-        let mut file = File::open(path)?;
+    #[cfg(test)]
+    fn load(path: &Path, total: u64, existing: u64, identity: [u8; 32]) -> Result<Self> {
+        Self::decode(File::open(path)?, total, existing, identity)
+    }
+
+    pub fn restore(
+        ctrl: &Checkpoint,
+        total: u64,
+        existing: u64,
+        identity: [u8; 32],
+    ) -> Result<Self> {
+        Self::decode(ctrl.read()?, total, existing, identity)
+    }
+
+    fn decode(mut file: File, total: u64, existing: u64, identity: [u8; 32]) -> Result<Self> {
         let mut header = [0u8; 34];
         file.read_exact(&mut header)?;
         ensure!(
@@ -228,10 +347,10 @@ impl Control {
     pub fn due(&self, seconds: u64) -> bool {
         seconds > 0 && self.last.elapsed() >= Duration::from_secs(seconds)
     }
-    pub fn save(&mut self, path: &Path, data: &File) -> Result<()> {
+    pub fn save(&mut self, ctrl: &Checkpoint, data: &File) -> Result<()> {
         data.sync_data()?;
         // The progress map contains a source digest and bitmap, never the URL.
-        atomic_write(path, false, |file| {
+        ctrl.write(|file| {
             file.write_all(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0])?;
             file.write_all(&(self.width as u32).to_be_bytes())?;
             file.write_all(&self.total.to_be_bytes())?;
@@ -251,6 +370,17 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_acl_recheck_erases_persisted_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"fixture secret").unwrap();
+        assert!(confirm_private(&path, &file, |_| Err("fixture".into())).is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn reject_oversized_bitmap_before_allocation() {
@@ -281,7 +411,14 @@ mod tests {
         let mut map = Control::new(10, 93, [1; 32]).unwrap();
         map.mark(0);
         map.mark(9);
-        map.save(&path, &data).unwrap();
+        let ctrl = Checkpoint {
+            path: path.clone(),
+            #[cfg(unix)]
+            directory: File::open(dir.path()).unwrap(),
+            #[cfg(windows)]
+            _parents: Vec::new(),
+        };
+        map.save(&ctrl, &data).unwrap();
         assert_eq!(
             Control::load(&path, 93, 93, [1; 32]).unwrap().completed(),
             13
