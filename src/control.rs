@@ -23,7 +23,28 @@ pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<
     } else {
         parent
     };
+    #[cfg(not(windows))]
     let mut temp = NamedTempFile::new_in(parent)?;
+    #[cfg(windows)]
+    let mut temp: NamedTempFile = {
+        use active_rpc_key_acl::{check_key_file_acl, restrict_key_file_acl};
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::Builder::new().make_in(parent, |name| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                // GENERIC_READ | GENERIC_WRITE | WRITE_DAC. Deny data access
+                // to other handles until the inherited ACL has been replaced.
+                .access_mode(0xc0040000)
+                .share_mode(4)
+                .open(name)
+        })?;
+        let file = temp.as_file();
+        restrict_key_file_acl(file)
+            .and_then(|()| check_key_file_acl(file))
+            .map_err(anyhow::Error::msg)?;
+        temp
+    };
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;

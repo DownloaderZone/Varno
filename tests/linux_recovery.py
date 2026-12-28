@@ -1,5 +1,10 @@
 """Linux CI: interrupt a real CLI process and impose a kernel file size limit."""
 import hashlib
+import os
+import json
+import socket
+import time
+import urllib.request
 import subprocess
 import sys
 import tempfile
@@ -103,4 +108,33 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     mirrors = [*cmd[:4], "-m2", *cmd[5:], "-s2", "-x2", "-k64K", base + "broken", base + "good"]
     subprocess.run(mirrors, cwd=root, check=True, timeout=15)
     assert (root / "broken").read_bytes() == DATA
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    daemon = [BIN, "--no-conf", "-D", "--enable-rpc", f"--rpc-listen-port={port}"]
+    env = dict(os.environ, VARNO_RPC_SECRET="local-fixture")
+
+    def rpc(method):
+        request = json.dumps(dict(jsonrpc="2.0", id=1, method=f"aria2.{method}",
+                                  params=["token:local-fixture"])).encode()
+        url = f"http://127.0.0.1:{port}/jsonrpc"
+        req = urllib.request.Request(url, request, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as response:
+            return json.load(response)["result"]
+
+    subprocess.run(daemon, cwd=root, env=env, check=True, timeout=10)
+    try:
+        assert rpc("getVersion")["version"]
+        assert subprocess.run(daemon, cwd=root, env=env, timeout=10).returncode != 0
+    finally:
+        assert rpc("shutdown") == "OK"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) != 0:
+                break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("daemon did not release listener")
     server.shutdown()

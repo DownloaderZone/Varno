@@ -558,17 +558,23 @@ async fn messages(server: Server, mut socket: WebSocket) {
                 continue
             }
         };
-        if socket
-            .send(Message::Text(response.to_string().into()))
-            .await
-            .is_err()
-        {
+        let send = socket.send(Message::Text(response.to_string().into()));
+        let sent = tokio::time::timeout(Duration::from_secs(10), send).await;
+        if !matches!(sent, Ok(Ok(()))) {
             break;
         }
     }
 }
 
 pub fn serve(manager: Manager, port: u16, secret: String) -> Result<u8> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+    serve_bound(manager, listener, secret)
+}
+
+/// Serve a pre-bound loopback socket, allowing startup failures to reach the caller.
+pub fn serve_bound(manager: Manager, listener: std::net::TcpListener, secret: String) -> Result<u8> {
+    ensure!(listener.local_addr()?.ip().is_loopback(), "loopback only");
+    listener.set_nonblocking(true)?;
     ensure!(!secret.is_empty(), "RPC requires a secret");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -586,7 +592,7 @@ pub fn serve(manager: Manager, port: u16, secret: String) -> Result<u8> {
                 defaults: Arc::new(Mutex::new(manager.opts().clone())),
                 session_id: hex::encode(random).into(),
             });
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
         let engine = manager.clone();
         let runner = tokio::task::spawn_blocking(move || engine.run(true));
         let stop = manager.clone();
