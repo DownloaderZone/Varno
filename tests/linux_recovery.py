@@ -186,6 +186,7 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     assert swapped.returncode != 0
     assert (root / "opened").read_bytes() == DATA
     assert (root / "swap").read_bytes() == b"unrelated"
+    assert (root / "swap.aria2").exists()
 
     mirrors = [*cmd[:4], "-m2", *cmd[5:], "-s2", "-x2", "-k64K", base + "broken", base + "good"]
     subprocess.run(mirrors, cwd=root, check=True, timeout=15)
@@ -220,5 +221,7 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     else:
         raise AssertionError("daemon did not release listener")
     if len(sys.argv) > 2:
-        soak(root, base, port, int(sys.argv[2]))
+        workload = root / "workload"
+        workload.mkdir()
+        soak(workload, base, port, int(sys.argv[2]))
     server.shutdown()
