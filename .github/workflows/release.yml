@@ -28,6 +28,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +stable test --locked --all-targets --all-features
+      - run: python3 tests/linux_recovery.py target/debug/varno
       - run: cargo +stable package --locked --no-verify
       - if: always()
         run: cargo +stable fmt --all --check

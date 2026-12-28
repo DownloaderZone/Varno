@@ -1,0 +1,81 @@
+"""Linux CI: interrupt a real CLI process and impose a kernel file size limit."""
+import hashlib
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+DATA = hashlib.shake_256(b"Varno recovery fixture").digest(2 << 20)
+SHA = hashlib.sha256(DATA).hexdigest()
+BIN = Path(sys.argv[1]).resolve()
+blocked = threading.Event()
+release = threading.Event()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def headers_for(self, start, end):
+        ranged = "Range" in self.headers
+        self.send_response(206 if ranged else 200)
+        if ranged:
+            self.send_header("Content-Range", f"bytes {start}-{end-1}/{len(DATA)}")
+        self.send_header("Content-Length", str(end - start))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", '"stable"')
+        self.end_headers()
+
+    def do_HEAD(self):
+        self.headers_for(0, len(DATA))
+
+    def do_GET(self):
+        start, end = 0, len(DATA)
+        if "Range" in self.headers:
+            start, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            end = last + 1
+        self.headers_for(start, end)
+        try:
+            if self.path == "/kill" and not release.is_set():
+                self.wfile.write(DATA[:len(DATA)//2])
+                blocked.set()
+                release.wait(15)
+                return
+            self.wfile.write(DATA[start:end])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Fixture(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = Path(directory)
+    base = f"http://127.0.0.1:{server.server_port}/"
+    cmd = [BIN, "--no-conf", "--no-netrc", "--no-proxy=*", "-m1", "--piece-length=64K",
+           f"--checksum=sha-256={SHA}"]
+    with subprocess.Popen(cmd + [base + "kill"], cwd=root) as child:
+        try:
+            assert blocked.wait(10)
+            assert child.poll() is None and (root / "kill.aria2").exists()
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+            release.set()
+
+    limited = ["prlimit", "--fsize=262144", "--", *cmd, base + "limited"]
+    result = subprocess.run(limited, cwd=root, timeout=15)
+    assert result.returncode != 0 and (root / "limited.aria2").exists()
+    assert (root / "limited").stat().st_size == 262144
+
+    names = ["kill", "limited", *(f"job-{n}" for n in range(32))]
+    batch = [*cmd, "-Z", "-j8", "-x4", "-s4", "-k64K", *(base + name for name in names)]
+    subprocess.run(batch, cwd=root, check=True, timeout=60)
+    for name in names:
+        assert hashlib.sha256((root / name).read_bytes()).hexdigest() == SHA
+    assert not list(root.glob("*.aria2"))
+    server.shutdown()

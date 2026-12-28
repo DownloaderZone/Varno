@@ -128,6 +128,9 @@ the file size, per-host limit and session concurrency. `--disk-cache` bounds
 the per-job write buffers, capped at 128 KiB per lane. The OS page cache is
 separate. `--max-download-limit` is divided between lanes; the overall limit
 uses a shared clock. `--file-allocation` defaults to `none`.
+Each manager budgets up to 128 transfer workers across active jobs. Workers
+claim more ranges as they finish on large files. This limit excludes RPC,
+DNS and other runtime threads. The benchmarks above predate this change.
 
 ## Progress and sessions
 
@@ -139,6 +142,14 @@ source/validator tag. The reader also accepts native-endian version 0.
 Incomplete legacy blocks are fetched again. Keep backups of important
 partial files until interoperability has been validated on the target server.
 No control file is generated for an unknown-length stream.
+
+With `-c` and no sidecar or checksum, Varno streams from byte zero and
+compares the existing prefix before appending. A mismatch leaves the file
+unchanged. This costs a full transfer, even for a complete file. Without
+a checksum, saved pieces are reused only with a matching source tag and
+strong HTTP ETag. Other checkpoints restart from zero. Use a trusted
+SHA-256 checksum for mutable sources: an ETag cannot detect local edits,
+and a server without validators can change between range requests.
 
 `--checksum=sha-256=HEX` verifies the result. `-V` checks existing bytes
 against available checksums; Metalink pieces with matching hashes can be
