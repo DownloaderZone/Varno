@@ -572,7 +572,11 @@ pub fn serve(manager: Manager, port: u16, secret: String) -> Result<u8> {
 }
 
 /// Serve a pre-bound loopback socket, allowing startup failures to reach the caller.
-pub fn serve_bound(manager: Manager, listener: std::net::TcpListener, secret: String) -> Result<u8> {
+pub fn serve_bound(
+    manager: Manager,
+    listener: std::net::TcpListener,
+    secret: String,
+) -> Result<u8> {
     ensure!(listener.local_addr()?.ip().is_loopback(), "loopback only");
     listener.set_nonblocking(true)?;
     ensure!(!secret.is_empty(), "RPC requires a secret");

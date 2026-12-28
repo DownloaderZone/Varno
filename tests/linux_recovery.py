@@ -1,7 +1,8 @@
 """Linux CI: interrupt a real CLI process and impose a kernel file size limit."""
 import hashlib
-import os
 import json
+import os
+import secrets
 import socket
 import time
 import urllib.request
@@ -66,6 +67,67 @@ class Fixture(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def soak(root, base, port, seconds):
+    """Reuse one RPC process across batches and sample resources while idle."""
+    token = secrets.token_hex(32)
+    env = dict(os.environ, VARNO_RPC_SECRET=token)
+    cmd = [BIN, "--no-conf", "--no-netrc", "--no-proxy=*", "--quiet", "--enable-rpc",
+           f"--rpc-listen-port={port}", "--max-download-result=32", "-j4", "-s3",
+           "-x3", "-k128K", "--piece-length=64K", f"--checksum=sha-256={SHA}"]
+    endpoint = f"http://127.0.0.1:{port}/jsonrpc"
+
+    def call(method, *args):
+        data = json.dumps(dict(jsonrpc="2.0", id=1, method=f"aria2.{method}",
+                               params=["token:" + token, *args])).encode()
+        req = urllib.request.Request(endpoint, data, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return json.load(response)["result"]
+
+    child = subprocess.Popen(cmd, cwd=root, env=env)
+    try:
+        proc = Path(f"/proc/{child.pid}")
+        start = time.monotonic()
+        while True:
+            try:
+                call("getVersion")
+                break
+            except urllib.error.URLError:
+                assert child.poll() is None and time.monotonic() - start < 10
+                time.sleep(0.05)
+        count = peak_rss = peak_fds = 0
+        while time.monotonic() - start < seconds:
+            batch = [f"soak-{count+i}" for i in range(8)]
+            for name in batch:
+                call("addUri", [base + name])
+            count += len(batch)
+            deadline = time.monotonic() + 30
+            while True:
+                stats = call("getGlobalStat")
+                if int(stats["numStoppedTotal"]) == count:
+                    break
+                assert time.monotonic() < deadline, stats
+                time.sleep(0.05)
+            assert int(stats["numStopped"]) <= 32
+            for name in batch:
+                path = root / name
+                assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA
+                path.unlink()
+            rss = int((proc / "status").read_text().split("VmRSS:")[1].split()[0])
+            fds = len(list((proc / "fd").iterdir()))
+            peak_rss, peak_fds = max(peak_rss, rss), max(peak_fds, fds)
+            assert rss < 128 * 1024 and fds < 128, (rss, fds)
+            time.sleep(0.5)
+        assert not list(root.glob("*.aria2"))
+        print(f"Soak: {count} verified files in {seconds}s; peak sampled idle RSS "
+              f"{peak_rss} KiB, {peak_fds} descriptors", flush=True)
+        assert call("shutdown") == "OK"
+        assert child.wait(timeout=10) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handler) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(directory)
@@ -91,6 +153,26 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     result = subprocess.run(limited, cwd=root, timeout=15)
     assert result.returncode != 0 and (root / "limited.aria2").exists()
     assert (root / "limited").stat().st_size == 262144
+
+    # Fill only a private tmpfs, then free space and resume on the same mount.
+    if os.getenv("VARNO_TEST_ENOSPC") == "1":
+        volume = root / "volume"
+        volume.mkdir()
+        subprocess.run(["sudo", "mount", "-t", "tmpfs", "-o", "size=4M", "tmpfs", volume],
+                       check=True)
+        try:
+            filler = volume / "filler"
+            filler.write_bytes(bytes(3 << 20))
+            full = subprocess.run([*cmd, base + "full"], cwd=volume, timeout=15,
+                                  capture_output=True)
+            assert full.returncode != 0 and b"os error 28" in full.stderr, full
+            assert (volume / "full.aria2").exists()
+            filler.unlink()
+            subprocess.run([*cmd, base + "full"], cwd=volume, check=True, timeout=15)
+            assert (volume / "full").read_bytes() == DATA
+            assert not (volume / "full.aria2").exists()
+        finally:
+            subprocess.run(["sudo", "umount", volume], check=True)
 
     names = ["kill", "limited", *(f"job-{n}" for n in range(32))]
     batch = [*cmd, "-Z", "-j8", "-x4", "-s4", "-k64K", *(base + name for name in names)]
@@ -137,4 +219,6 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
         time.sleep(0.05)
     else:
         raise AssertionError("daemon did not release listener")
+    if len(sys.argv) > 2:
+        soak(root, base, port, int(sys.argv[2]))
     server.shutdown()

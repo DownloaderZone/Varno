@@ -35,7 +35,9 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +stable test --locked --all-targets --all-features
-      - run: python3 tests/linux_recovery.py target/debug/varno
+      - run: python3 tests/linux_recovery.py target/debug/varno 3
+        env:
+          VARNO_TEST_ENOSPC: '1'
       - run: bash tests/sftp.sh target/debug/varno
       - run: cargo +stable package --locked --no-verify
       - if: always()
@@ -60,6 +62,10 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --release --bin varno
+      - name: Sustained RPC and download test
+        if: matrix.arch == 'linux-amd64'
+        timeout-minutes: 15
+        run: python3 tests/linux_recovery.py target/release/varno 600
       - name: Package binary
         run: |
           cp target/release/varno varno

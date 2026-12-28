@@ -50,7 +50,10 @@ fn probe(entry: &Entry, easy: &mut Client) -> Result<(usize, Metadata)> {
         }
     }
     if let Some(e) = last {
-        if job.options.dry_run || matches!(exit_code(&e), 3 | 32) {
+        if job.options.dry_run
+            || job.sources[0].scheme() == "sftp"
+            || matches!(exit_code(&e), 3 | 32)
+        {
             return Err(e);
         }
     }

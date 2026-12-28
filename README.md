@@ -161,8 +161,10 @@ whole-file checksums. A checksum mismatch after reusing a bare prefix triggers
 one full restart. This can replace the existing bytes. Saved sessions omit
 URL usernames and passwords; supply credentials separately after reloading.
 Query strings can still contain access tokens. Store sessions, cookies and
-downloads under private directories. On Windows, check the inherited ACLs:
-Varno does not install a separate user-only ACL.
+downloads under private directories. On Windows, Varno applies and checks
+an owner-only ACL before writing sessions, cookies and checkpoints. These
+writes require a filesystem supporting ACLs. Downloaded content inherits
+the destination directory's permissions.
 Reload the original Metalink to retain its piece hashes.
 
 ## RPC and migration limits
@@ -178,6 +180,17 @@ Avoid command-line secrets because other processes may see the arguments.
 RPC accepts up to 256 calls per batch including multicall entries, with
 eight concurrent dispatches and 32 WebSockets per process. Authenticate a
 WebSocket within 15 seconds using a single request to receive events.
+On Unix, `-D` starts a detached process and waits for queue setup and RPC
+socket binding. For service managers, run in the foreground.
+
+## Release checks
+
+Linux CI runs `cargo audit --deny warnings`, strict Clippy, Rust tests,
+loopback OpenSSH transfers and recovery checks including a full tmpfs.
+Manual release rehearsals also run a ten-minute RPC download workload
+and verify GitHub attestations for the archives and `SHA256SUMS`.
+Publication requires an explicit `publish` input on `master` and approval
+in the `release` environment. No packages are published by a push.
 
 The v3.0.0 release predates the rename. Build from the current branch for
 `varno`. To also build the legacy `aria2c` command, run
