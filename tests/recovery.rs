@@ -42,7 +42,9 @@ fn run(dir: &tempfile::TempDir, listener: &TcpListener, replies: &[&str]) -> (i3
                     match listener.accept() {
                         Ok((mut socket, _)) => {
                             log.push(request(&mut socket));
-                            let _ = write!(socket, "HTTP/1.1 {reply}");
+                            // This fixture serves one request per TCP connection.
+                            let response = reply.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                            let _ = write!(socket, "HTTP/1.1 {response}");
                             break;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
