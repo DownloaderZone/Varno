@@ -16,10 +16,18 @@ pub(crate) fn sidecar(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let mut temp = NamedTempFile::new_in(path.parent().context("missing parent directory")?)?;
+    let parent = path.parent().context("missing parent directory")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let mut temp = NamedTempFile::new_in(parent)?;
     write(temp.as_file_mut())?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -28,6 +36,7 @@ pub(crate) struct Control {
     pub total: u64,
     bits: Vec<u8>,
     identity: [u8; 32],
+    pub identified: bool,
     last: Instant,
 }
 
@@ -46,6 +55,7 @@ impl Control {
             width,
             total,
             identity,
+            identified: false,
             bits: vec![0; bytes as usize],
             last: Instant::now(),
         })
@@ -75,6 +85,9 @@ impl Control {
         } else {
             u64::from_be_bytes(size)
         };
+        if existing > total {
+            return Err(failure(8, "destination exceeds remote length"));
+        }
         if saved_total != total {
             return Err(failure(8, "remote length changed"));
         }
@@ -105,6 +118,7 @@ impl Control {
                     "source or validator changed; refusing to combine versions",
                 ));
             }
+            map.identified = !trailer.is_empty();
         }
         for i in (existing / map.width)..map.count() {
             if map.has(i) && map.offset(i + 1) > existing {

@@ -233,6 +233,7 @@ impl Options {
                     key.trim().to_ascii_lowercase().as_str(),
                     "range"
                         | "if-range"
+                        | "if-match"
                         | "accept-encoding"
                         | "content-length"
                         | "transfer-encoding"

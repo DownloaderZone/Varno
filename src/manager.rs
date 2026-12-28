@@ -121,6 +121,7 @@ struct Queue {
     stopped: u64,
     next: u64,
     active: usize,
+    extra_workers: usize,
     result: u8,
 }
 
@@ -140,6 +141,24 @@ struct Inner {
 #[derive(Clone)]
 pub struct Manager(Arc<Inner>);
 
+pub(crate) struct Workers<'a> {
+    inner: &'a Inner,
+    extra: usize,
+}
+
+impl Workers<'_> {
+    pub fn count(&self) -> usize {
+        1 + self.extra
+    }
+}
+
+impl Drop for Workers<'_> {
+    fn drop(&mut self) {
+        self.inner.queue.lock().extra_workers -= self.extra;
+        self.inner.wake.notify_all();
+    }
+}
+
 impl Manager {
     pub fn new(mut options: Options) -> Self {
         options.urls.clear();
@@ -151,6 +170,7 @@ impl Manager {
                 stopped: 0,
                 next: 1,
                 active: 0,
+                extra_workers: 0,
                 result: 0,
             }),
             wake: Condvar::new(),
@@ -166,6 +186,17 @@ impl Manager {
 
     pub(crate) fn opts(&self) -> &Options {
         &self.0.options
+    }
+    pub(crate) fn reserve_workers(&self, wanted: usize) -> Workers<'_> {
+        let mut q = self.0.queue.lock();
+        let concurrent = self.0.concurrent.load(Relaxed).clamp(1, 128);
+        let available = 128usize.saturating_sub(q.active + q.extra_workers);
+        let extra = wanted.min(128 / concurrent).saturating_sub(1).min(available);
+        q.extra_workers += extra;
+        Workers {
+            inner: &self.0,
+            extra,
+        }
     }
     pub(crate) fn limits(&self, options: &Options) {
         self.0
@@ -484,7 +515,10 @@ impl Manager {
         let mut last_summary = Instant::now();
         let mut last_readout = Instant::now();
         loop {
-            if !self.stopping() && q.active < self.0.concurrent.load(Relaxed) {
+            if !self.stopping()
+                && q.active < self.0.concurrent.load(Relaxed)
+                && q.active + q.extra_workers < 128
+            {
                 if let Some(entry) = q.waiting.pop_front() {
                     {
                         let mut s = entry.status.lock();

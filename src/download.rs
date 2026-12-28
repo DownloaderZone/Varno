@@ -14,7 +14,7 @@ use std::{
     io::{self, BufWriter, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     thread,
     time::Duration,
 };
@@ -77,10 +77,14 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
     for part in parent.strip_prefix(&opt.dir)?.components() {
         current.push(part);
         if !current.exists() {
-            fs::create_dir(&current)?;
+            if let Err(err) = fs::create_dir(&current) {
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+            }
         }
         ensure!(
-            current.canonicalize()?.starts_with(&root),
+            !current.is_symlink() && current.canonicalize()?.starts_with(&root),
             "destination outside output directory"
         );
     }
@@ -92,8 +96,8 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
         };
         let ctrl = sidecar(&dest);
         ensure!(
-            !dest.is_symlink() && !ctrl.is_symlink(),
-            "refusing symlink destination"
+            !dest.is_symlink() && !ctrl.is_symlink() && (!ctrl.exists() || ctrl.is_file()),
+            "invalid destination or progress file"
         );
         let verify = opt.check_integrity
             && (entry.job.integrity.whole.is_some() || entry.job.integrity.pieces.is_some());
@@ -114,6 +118,11 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool)> {
                 file.try_lock_exclusive()
                     .map_err(|_| failure(11, "destination in use"))?;
                 ensure!(file.metadata()?.is_file(), "expected a regular file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    ensure!(file.metadata()?.nlink() == 1, "refusing hard-linked output");
+                }
                 return Ok((dest, file, resume));
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && opt.auto_file_renaming => {
@@ -245,10 +254,9 @@ impl Transfer<'_> {
             || self.cancelled(),
             |mut data| {
                 if let Some(end) = end {
-                    ensure!(
-                        data.len() as u64 <= end - pos,
-                        "response longer than requested"
-                    );
+                    if data.len() as u64 > end - pos {
+                        return Err(failure(8, "response longer than requested"));
+                    }
                 }
                 self.manager.throttle(self.entry, data.len())?;
                 connection.1.bytes.fetch_add(data.len() as u64, Relaxed);
@@ -260,9 +268,9 @@ impl Transfer<'_> {
                     pending += n as u64;
                     self.entry.completed.fetch_add(n as u64, Relaxed);
                     data = &data[n..];
-                    if self.total.is_some()
-                        && (pos.is_multiple_of(self.width) || Some(pos) == self.total)
-                    {
+                    // The last piece stays provisional until the protocol reports
+                    // success (including HTTP framing and FTP completion status).
+                    if end.is_some() && Some(pos) != end && pos.is_multiple_of(self.width) {
                         sink.flush()?;
                         self.control.lock().mark((pos - 1) / self.width);
                         pending = 0;
@@ -281,6 +289,10 @@ impl Transfer<'_> {
             if pos != end {
                 self.entry.completed.fetch_sub(pending, Relaxed);
                 return Err(failure(6, "short response"));
+            }
+            if pending != 0 {
+                self.control.lock().mark((pos - 1) / self.width);
+                self.checkpoint(false)?;
             }
         } else {
             self.file.set_len(pos)?;
@@ -319,6 +331,9 @@ impl Transfer<'_> {
                 Some(control.offset(start).max(self.prefix)..control.offset(end))
             } else {
                 self.control.lock().reset();
+                if attempts > 0 {
+                    self.checkpoint(true)?;
+                }
                 self.entry.completed.store(0, Relaxed);
                 None
             };
@@ -348,13 +363,31 @@ impl Transfer<'_> {
     fn run_lanes(&self, sources: &[usize], ranges: bool, primary: &mut Client) -> Result<()> {
         let count = self.control.lock().count();
         let error = Mutex::new(None);
+        let next = AtomicU64::new(0);
+        // Give faster mirrors more work on large files. Keep small transfers
+        // to one request per lane and avoid tiny requests near the tail.
+        let lanes = self.lanes as u64;
+        let minimum = self.entry.job.options.min_split_size.max(8 << 20);
+        let windows = if ranges && lanes > 1 {
+            (self.total.unwrap_or(0) / minimum)
+                .clamp(lanes, lanes * 8)
+                .min(count)
+        } else {
+            1
+        };
         thread::scope(|scope| -> Result<()> {
             let run = |lane: usize, easy: &mut Client| {
-                let edge = |i: usize| count * i as u64 / self.lanes as u64;
-                if let Err(err) = self.lane(easy, lane, sources, edge(lane)..edge(lane + 1), ranges)
-                {
-                    error.lock().get_or_insert(err);
-                    self.interrupted.store(true, Relaxed);
+                let edge = |i: u64| count * i / windows;
+                while !self.cancelled() {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= windows {
+                        break;
+                    }
+                    if let Err(err) = self.lane(easy, lane, sources, edge(i)..edge(i + 1), ranges) {
+                        error.lock().get_or_insert(err);
+                        self.interrupted.store(true, Relaxed);
+                        break;
+                    }
                 }
             };
             for lane in 1..self.lanes {
@@ -367,8 +400,59 @@ impl Transfer<'_> {
         if let Some(e) = error.into_inner() {
             return Err(e);
         }
+        if self.entry.cancelled() {
+            return Err(failure(7, "interrupted"));
+        }
         Ok(())
     }
+}
+
+// A file without a trusted digest or saved validator might be unrelated,
+// even when its length matches. Compare the prefix in one pass and append
+// only after the entire existing file matches. Never truncate on mismatch.
+fn compare_and_append(
+    manager: &Manager,
+    entry: &Entry,
+    client: &mut Client,
+    mut file: &File,
+    request: Request<'_>,
+) -> Result<()> {
+    let existing = file.metadata()?.len();
+    let mut pos = 0u64;
+    let mut scratch = vec![0; 64 * 1024];
+    let connection = entry.connect(request.url);
+    entry.completed.store(0, Relaxed);
+    request.perform(
+        client,
+        || entry.cancelled(),
+        |mut bytes| {
+            if request.total.is_some_and(|n| bytes.len() as u64 > n - pos) {
+                return Err(failure(8, "response longer than expected"));
+            }
+            manager.throttle(entry, bytes.len())?;
+            entry.transferred.fetch_add(bytes.len() as u64, Relaxed);
+            connection.1.bytes.fetch_add(bytes.len() as u64, Relaxed);
+            while pos < existing && !bytes.is_empty() {
+                let n = (existing - pos).min(bytes.len().min(scratch.len()) as u64) as usize;
+                file.read_exact(&mut scratch[..n])?;
+                if scratch[..n] != bytes[..n] {
+                    return Err(failure(8, "existing bytes differ from remote file"));
+                }
+                pos += n as u64;
+                bytes = &bytes[n..];
+            }
+            file.write_all(bytes)?;
+            pos += bytes.len() as u64;
+            entry.completed.store(pos, Relaxed);
+            Ok(())
+        },
+    )?;
+    if pos < existing || request.total.is_some_and(|n| n != pos) {
+        return Err(failure(8, "remote file is shorter than expected"));
+    }
+    file.sync_all()?;
+    entry.total.store(pos, Relaxed);
+    Ok(())
 }
 
 pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
@@ -419,7 +503,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
     let existing = file.metadata()?.len();
     let identity = Sha256::digest(format!(
         "{}\n{}",
-        job.sources[0],
+        job.sources[primary],
         meta.etag.as_deref().unwrap_or("")
     ))
     .into();
@@ -428,6 +512,28 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         .pieces
         .as_ref()
         .map_or(opts.piece_length, |(n, _)| *n);
+    let has_digest =
+        job.integrity.pieces.is_some() || job.integrity.whole.is_some() || http_digest.is_some();
+    if resume && existing > 0 && !ctrl.exists() && !has_digest {
+        if total.is_some_and(|n| existing > n) {
+            return Err(failure(8, "existing file is larger than remote file"));
+        }
+        return compare_and_append(
+            manager,
+            entry,
+            &mut easy,
+            &file,
+            Request {
+                opts,
+                url: &urls[primary],
+                head: false,
+                span: None,
+                total,
+                etag: meta.etag.as_deref(),
+                limit: opts.max_download_limit,
+            },
+        );
+    }
     let verify = existing > 0
         && opts.check_integrity
         && total.is_some()
@@ -438,12 +544,16 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         check_existing(entry, &path, &mut c)?;
         c
     } else if resume && ctrl.exists() {
-        Control::load(
+        let mut saved = Control::load(
             &ctrl,
             total.context("cannot resume without length")?,
             existing,
             identity,
-        )?
+        )?;
+        if !has_digest && (!saved.identified || meta.etag.is_none()) {
+            saved.reset();
+        }
+        saved
     } else {
         let mut c = Control::new(width, total.unwrap_or(0), identity)?;
         if resume && existing > 0 {
@@ -482,16 +592,16 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
     }
     let mut sources = Vec::new();
     let mut hosts = HashMap::new();
-    let cap = opts
-        .split
-        .min((128 / manager.opts().max_concurrent_downloads.max(1)).max(1))
-        .min((total.unwrap_or(0) / opts.min_split_size).max(1) as usize)
-        .min(control.count().max(1) as usize);
+    let cap = (opts.split as u64)
+        .min((total.unwrap_or(0) / opts.min_split_size).max(1))
+        .min(control.count().max(1)) as usize;
     let order = (primary..urls.len()).chain(0..primary).collect::<Vec<_>>();
-    for &i in order
+    // Without a digest, different mirrors cannot be assumed byte-identical.
+    let ranged_sources = if has_digest { &order[..] } else { &order[..1] };
+    for &i in ranged_sources
         .iter()
         .cycle()
-        .take(urls.len() * opts.max_connection_per_server)
+        .take(ranged_sources.len() * opts.max_connection_per_server)
     {
         let url = &urls[i];
         let used = hosts.entry(url.host_str()).or_insert(0);
@@ -509,7 +619,8 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
     if !ranges && completed > 0 && Some(completed) != total {
         return Err(failure(8, "cannot resume encoded data"));
     }
-    let lanes = if ranges { sources.len() } else { 1 };
+    let workers = manager.reserve_workers(if ranges { sources.len() } else { 1 });
+    let lanes = workers.count();
     let mut tx = Transfer {
         manager,
         entry,
@@ -525,9 +636,9 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         sources: urls,
         interrupted: AtomicBool::new(false),
     };
-    if Some(completed) != total {
+    if Some(completed) != total || total == Some(0) {
         let mut result = tx.run_lanes(
-            if lanes == 1 { &order } else { &sources },
+            if ranges { &sources[..lanes] } else { &order },
             ranges,
             &mut easy,
         );
@@ -551,6 +662,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             return Err(error);
         }
     }
+    drop(workers);
     if let Some(total) = total {
         ensure!(
             tx.control.lock().completed() == total,

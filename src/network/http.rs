@@ -39,7 +39,7 @@ impl Metadata {
             size: get("content-length").and_then(|s| s.parse().ok()),
             ranges: get("accept-ranges").is_some_and(|s| s.eq_ignore_ascii_case("bytes")),
             etag: get("etag")
-                .filter(|s| s.starts_with('"') && s.ends_with('"'))
+                .filter(|s| s.len() >= 2 && s.starts_with('"') && s.ends_with('"'))
                 .map(str::to_owned),
             filename: get("content-disposition")
                 .and_then(filename)
@@ -198,9 +198,9 @@ impl Request<'_> {
             }
             if let Some(s) = &self.span {
                 q = q.header("range", format!("bytes={}-{}", s.start, s.end - 1));
-                if let Some(tag) = self.etag {
-                    q = q.header("if-range", tag);
-                }
+            }
+            if let Some(tag) = self.etag {
+                q = q.header("if-match", tag);
             }
             let mut response = q.send().await.map_err(reqwest::Error::without_url)?;
             let status = response.status().as_u16();
@@ -226,6 +226,7 @@ impl Request<'_> {
                 let code = match status {
                     401 | 403 => 24,
                     404 | 410 => 3,
+                    412 => 8,
                     429 | 500..=599 => 29,
                     _ => 22,
                 };
@@ -250,6 +251,19 @@ impl Request<'_> {
                 return Err(failure(22, "unexpected partial response"));
             }
             let mut meta = Metadata::headers(headers);
+            if let Some(expected) = self.etag {
+                if headers.contains_key("etag") && meta.etag.as_deref() != Some(expected) {
+                    return Err(failure(8, "remote ETag changed during transfer"));
+                }
+            }
+            if !self.head && !o.http_accept_gzip {
+                let length = self.span.as_ref().map(|s| s.end - s.start).or(self.total);
+                if let (Some(expected), Some(actual)) = (length, meta.size) {
+                    if actual != expected {
+                        return Err(failure(8, "response length changed during transfer"));
+                    }
+                }
+            }
             if !same {
                 meta.duplicates.clear();
             }

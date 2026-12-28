@@ -151,6 +151,7 @@ fn resume_and_preserve_original_name_collision() {
     let server = Fixture::new(false);
     let mut opts = server.options(&dir);
     opts.resume = true;
+    opts.checksum = Some(format!("sha-256={:x}", Sha256::digest(DATA)));
     fs::write(dir.path().join("file"), &DATA[..9]).unwrap();
     assert_eq!(run(opts), 0);
     let first = server
@@ -228,6 +229,7 @@ fn passive_ftp_resume() {
         "--no-conf",
         "--no-netrc",
         "-c",
+        &format!("--checksum=sha-256={:x}", Sha256::digest(DATA)),
         "-d",
         dir.path().to_str().unwrap(),
         "--max-tries=1",
