@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 508" width="900" height="508" role="img" aria-labelledby="title desc">
-  <title id="title">aria2c Linux HTTP loopback benchmark</title>
-  <desc id="desc">For one and four connections the Rust engine used less memory and achieved higher throughput. CPU time was lower for one connection and higher for four.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 700" width="900" height="700" role="img" aria-labelledby="title desc">
+  <title id="title">Varno Linux benchmarks</title>
+  <desc id="desc">Historical HTTP loopback throughput, memory and CPU comparisons, followed by HTTPS medians in megabits per second: Varno 3.1.0 one connection 1228, four connections 1158, curl 8.18.0 one connection 1247.</desc>
   <style>
     text { font: 16px system-ui, sans-serif; fill: #e8eef7 }
     .heading { font-size: 20px; font-weight: 700 }
@@ -55,5 +55,22 @@
     <rect x="180" y="83" width="514" height="16" rx="3" class="new"/>
     <g class="value"><text x="747" y="29">0.13</text><text x="447" y="49">0.06</text>
     <text x="619" y="77">0.10</text><text x="704" y="97">0.12</text></g>
+  </g>
+  <g transform="translate(0 520)">
+    <rect width="900" height="180" rx="16" fill="#101b2d"/>
+    <text x="28" y="34" class="heading">HTTPS · Ubuntu minimal image</text>
+    <text x="397" y="34" class="unit">Median Mbit/s · three runs each · higher is better</text>
+    <text x="28" y="75">Varno 3.1.0 · 1</text>
+    <text x="28" y="107">Varno 3.1.0 · 4</text>
+    <text x="28" y="139">curl 8.18.0 · 1</text>
+    <path d="M180 53V150" class="axis"/>
+    <rect x="180" y="60" width="590" height="18" rx="3" class="new"/>
+    <rect x="180" y="92" width="556" height="18" rx="3" class="new"/>
+    <rect x="180" y="124" width="599" height="18" rx="3" class="old"/>
+    <g class="value">
+      <text x="780" y="75">1,228</text>
+      <text x="746" y="107">1,158</text>
+      <text x="789" y="139">1,247</text>
+    </g>
   </g>
 </svg>

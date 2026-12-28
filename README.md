@@ -32,7 +32,7 @@ On a Linux loopback test with a 128 MiB file, the Rust engine reached
 with four. Peak memory fell by **52%** and **47%**, respectively.
 Four connections cost the Rust client 0.02 more CPU seconds per file.
 
-![Three paired bar charts comparing throughput, peak resident memory and CPU time for the Rust engine and aria2 1.37.0. Values are in the table below.](docs/benchmarks.svg)
+![Linux benchmark charts: historical loopback results and separate HTTPS medians for Varno 3.1.0 and curl. Values are in the tables below.](docs/benchmarks.svg)
 
 | Median per download | aria2 1.37.0 · 1 conn. | Rust · 1 conn. | aria2 1.37.0 · 4 conn. | Rust · 4 conn. |
 |:--|--:|--:|--:|--:|
@@ -61,6 +61,34 @@ time, storage and server limits can change the outcome. In a separate
 64 MiB run, four-connection throughput was 973.0 MiB/s for Rust and
 387.9 MiB/s for aria2 1.37.0. The fixture observed some early socket
 closures during range requests; all final file hashes matched.
+
+### HTTPS downloads over the internet
+
+On 2026-12-28, the Linux AMD64 release candidate (`a7175199`) downloaded
+the [Ubuntu 24.04 minimal image](https://cloud-images.ubuntu.com/minimal/releases/noble/release/)
+on a 32-logical-CPU Ubuntu server. Each file was 244,645,888 bytes. The
+three clients/configurations ran sequentially in rotating order after a
+single four-connection Varno warm-up. All ten files matched Ubuntu's
+SHA-256 (`998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60`).
+
+| Client | Connections | Median Mbit/s | Range, Mbit/s |
+|:--|--:|--:|--:|
+| Varno 3.1.0 | 1 | 1,228 | 1,114–1,234 |
+| Varno 3.1.0 | 4 | 1,158 | 831–1,228 |
+| curl 8.18.0 | 1 | 1,247 | 1,164–1,280 |
+
+Rates use decimal megabits and elapsed time from process launch through
+exit, sampled every 25 ms. Hashing was excluded. Varno used
+`--no-conf --no-netrc=true --file-allocation=none --disk-cache=16M -k4M`
+with `-x1 -s1` or `-x4 -s4`. One connection performed best for Varno
+on this route. Short transfers exceeded the nominal 1 Gbit/s port rate;
+these figures measure application throughput and cannot establish link capacity.
+
+A separate single-connection Varno download of Ubuntu Server 24.04.5
+(4,080,486,400 bytes) took 54.782 s, or **596 Mbit/s**, and matched the
+[published SHA-256](https://releases.ubuntu.com/24.04/SHA256SUMS). The
+sampled process memory high-water mark was 9,840 KiB. These results
+cover two sources on one host; performance varies by route and server.
 
 ## Architecture
 
@@ -190,6 +218,8 @@ Linux CI runs `cargo audit --deny warnings`, strict Clippy, Rust tests,
 loopback OpenSSH transfers and recovery checks including a full tmpfs.
 Manual release rehearsals also run a ten-minute RPC download workload
 and verify GitHub attestations for the archives and `SHA256SUMS`.
+The Apple Silicon binary is cross-compiled on an Intel Mac. CI checks
+the ARM64 architecture with `lipo` and runs the Rust tests on the Intel host.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
 
