@@ -12,6 +12,8 @@ use std::{
 const BODY: &[u8] = b"abcdefghijk";
 
 fn request(socket: &mut TcpStream) -> String {
+    // macOS inherits O_NONBLOCK from the listener. Read headers with a deadline.
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
