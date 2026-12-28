@@ -139,7 +139,10 @@ evidence of a successful transfer. For known lengths the `.aria2` sidecar
 records complete pieces. The writer syncs data before replacing the sidecar.
 Version 1 files use the original network-order fields, followed by a Rust
 source/validator tag. The reader also accepts native-endian version 0.
-Incomplete legacy blocks are fetched again. Keep backups of important
+Maps without a verified source tag restart from zero unless piece hashes
+are independently checked. Bitmap memory is limited to 8 MiB per job and
+64 MiB across the process. Increase `--piece-length` for very large files.
+Keep backups of important
 partial files until interoperability has been validated on the target server.
 No control file is generated for an unknown-length stream.
 
@@ -154,7 +157,12 @@ and a server without validators can change between range requests.
 `--checksum=sha-256=HEX` verifies the result. `-V` checks existing bytes
 against available checksums; Metalink pieces with matching hashes can be
 reused. The saved session contains pending URI groups, output paths and
-whole-file checksums. Protect it as private data: URLs may carry credentials.
+whole-file checksums. A checksum mismatch after reusing a bare prefix triggers
+one full restart. This can replace the existing bytes. Saved sessions omit
+URL usernames and passwords; supply credentials separately after reloading.
+Query strings can still contain access tokens. Store sessions, cookies and
+downloads under private directories. On Windows, check the inherited ACLs:
+Varno does not install a separate user-only ACL.
 Reload the original Metalink to retain its piece hashes.
 
 ## RPC and migration limits
@@ -166,6 +174,10 @@ Supply `token:<secret>` as the first parameter, including within each
 `system.multicall` item. Use `system.listMethods` to discover methods.
 Use a private SSH tunnel for remote clients. RPC grants filesystem write
 access as the process user; run it under an unprivileged account.
+Avoid command-line secrets because other processes may see the arguments.
+RPC accepts up to 256 calls per batch including multicall entries, with
+eight concurrent dispatches and 32 WebSockets per process. Authenticate a
+WebSocket within 15 seconds using a single request to receive events.
 
 The v3.0.0 release predates the rename. Build from the current branch for
 `varno`. To also build the legacy `aria2c` command, run

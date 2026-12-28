@@ -582,7 +582,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
         if total.is_some_and(|n| existing > n) {
             return Err(failure(8, "existing file is larger than remote file"));
         }
-        return compare_and_append(
+        compare_and_append(
             manager,
             entry,
             &mut easy,
@@ -596,7 +596,8 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
                 etag: meta.etag.as_deref(),
                 limit: opts.max_download_limit,
             },
-        );
+        )?;
+        return check_output(&file, &path);
     }
     let verify = existing > 0
         && (opts.check_integrity || (!ctrl.exists() && job.integrity.pieces.is_some()))

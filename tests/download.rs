@@ -180,6 +180,42 @@ fn bare_resume_repairs_bad_prefix_after_checksum_failure() {
 }
 
 #[test]
+fn untrusted_checkpoint_is_replayed_even_with_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Fixture::new(false);
+    let mut opts = server.options(&dir);
+    opts.checksum = Some(format!("sha-256={:x}", Sha256::digest(DATA)));
+    let mut map = vec![0; 10];
+    map[1] = 1;
+    map.extend(4u32.to_be_bytes());
+    map.extend((DATA.len() as u64).to_be_bytes());
+    map.extend(0u64.to_be_bytes());
+    map.extend(1u32.to_be_bytes());
+    map.push(0x80);
+    map.extend(1u32.to_be_bytes());
+    map.extend(*b"A2RS");
+    map.extend([0; 32]);
+    fs::write(dir.path().join("file.aria2"), map).unwrap();
+    fs::write(dir.path().join("file"), b"XXXX").unwrap();
+    assert_eq!(run(opts), 0);
+    assert_eq!(fs::read(dir.path().join("file")).unwrap(), DATA);
+}
+
+#[test]
+fn saved_sessions_omit_url_userinfo() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["varno", "--no-conf", "https://alice:private@example.org/x"];
+    let opts = Options::try_parse_from(args).unwrap();
+    let job = jobs(&opts).unwrap().remove(0);
+    let manager = Manager::new(opts);
+    manager.add(job).unwrap();
+    let path = dir.path().join("session");
+    manager.save(&path).unwrap();
+    let saved = fs::read_to_string(path).unwrap();
+    assert!(saved.starts_with("https://example.org/x\n"));
+}
+
+#[test]
 fn reject_ambiguous_output_names() {
     for name in ["COM1.txt", "sub/nUl", "trailing.", "file\u{202e}txt"] {
         let args = ["varno", "-o", name, "https://example.org/x"];
