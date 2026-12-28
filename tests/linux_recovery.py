@@ -47,6 +47,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/swap":
             (root / "swap").rename(root / "opened")
             (root / "swap").write_bytes(b"unrelated")
+        if self.path == "/moved":
+            (root / "parent").rename(root / "pinned")
+            (root / "parent").symlink_to(root / "other", target_is_directory=True)
         start, end = 0, len(DATA)
         if "Range" in self.headers:
             start, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
@@ -187,6 +190,13 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     assert (root / "opened").read_bytes() == DATA
     assert (root / "swap").read_bytes() == b"unrelated"
     assert (root / "swap.aria2").exists()
+    (root / "other").mkdir()
+    (root / "other/moved").write_bytes(b"untouched")
+    moved = subprocess.run([*cmd, "-d", "parent", base + "moved"], cwd=root, timeout=15)
+    assert moved.returncode != 0
+    assert (root / "other/moved").read_bytes() == b"untouched"
+    assert not (root / "other/moved.aria2").exists()
+    assert (root / "pinned/moved.aria2").exists()
 
     mirrors = [*cmd[:4], "-m2", *cmd[5:], "-s2", "-x2", "-k64K", base + "broken", base + "good"]
     subprocess.run(mirrors, cwd=root, check=True, timeout=15)
@@ -208,6 +218,20 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
 
     subprocess.run(daemon, cwd=root, env=env, check=True, timeout=10)
     try:
+        assert rpc("getVersion")["version"]
+        idle = []
+        try:
+            for _ in range(72):
+                idle.append(socket.create_connection(("127.0.0.1", port), timeout=2))
+            for sock in idle:
+                sock.settimeout(7)
+                try:
+                    assert sock.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+        finally:
+            for sock in idle:
+                sock.close()
         assert rpc("getVersion")["version"]
         assert subprocess.run(daemon, cwd=root, env=env, timeout=10).returncode != 0
     finally:

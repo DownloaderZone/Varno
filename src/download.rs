@@ -213,9 +213,14 @@ fn open(entry: &Entry, path: &Path) -> Result<(PathBuf, File, bool, Checkpoint)>
             let mut flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             flags.set(OFlags::EXCL, exclusive);
             let name = dest.file_name().context("missing filename")?;
-            openat(&checkpoint.directory, name, flags, Mode::from_raw_mode(0o666))
-                .map(File::from)
-                .map_err(Into::into)
+            openat(
+                &checkpoint.directory,
+                name,
+                flags,
+                Mode::from_raw_mode(0o666),
+            )
+            .map(File::from)
+            .map_err(Into::into)
         };
         #[cfg(windows)]
         let opened = std::fs::OpenOptions::new()

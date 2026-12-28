@@ -1,6 +1,20 @@
 use std::process::Command;
 
 #[test]
+fn rpc_secret_precedence_and_redaction() {
+    let result = Command::new(env!("CARGO_BIN_EXE_varno"))
+        .args(["--no-conf", "--enable-rpc", "--rpc-secret=legacy-value"])
+        .env("VARNO_RPC_SECRET", "")
+        .env("ARIA2_RPC_SECRET", "fallback-value")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let message = String::from_utf8(result.stderr).unwrap();
+    assert!(message.contains("deprecated") && message.contains("set VARNO_RPC_SECRET"));
+    assert!(!message.contains("legacy-value") && !message.contains("fallback-value"));
+}
+
+#[test]
 fn varno_version() {
     let result = Command::new(env!("CARGO_BIN_EXE_varno"))
         .arg("--version")

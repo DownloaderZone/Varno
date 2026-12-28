@@ -294,20 +294,40 @@ impl Control {
         }
         let mut count = [0; 4];
         file.read_exact(&mut count)?;
-        // Legacy in-flight pieces are incomplete: download them again.
-        if count == [0; 4] {
-            let mut trailer = Vec::new();
-            file.take(37).read_to_end(&mut trailer)?;
-            if !trailer.is_empty()
-                && (trailer.len() != 36 || &trailer[..4] != b"A2RS" || trailer[4..] != identity)
-            {
-                return Err(failure(
-                    8,
-                    "source or validator changed; refusing to combine versions",
-                ));
-            }
-            map.identified = !trailer.is_empty();
+        // A legacy in-flight record contains index, length and block bitmap.
+        // Never trust a partial block or seek past a malformed record to a tag.
+        let records = u32_field(count) as u64;
+        if records > map.count().min(65536) {
+            map.reset();
+            return Ok(map);
         }
+        let mut budget = 8 << 20;
+        for _ in 0..records {
+            let mut fields = [0; 12];
+            file.read_exact(&mut fields)?;
+            let index = u32_field(fields[..4].try_into()?) as u64;
+            let len = u32_field(fields[4..8].try_into()?) as u64;
+            let bytes = u32_field(fields[8..].try_into()?) as u64;
+            if index >= map.count() || len == 0 || len > width || bytes == 0 || bytes > budget {
+                map.reset();
+                return Ok(map);
+            }
+            budget -= bytes;
+            let copied = std::io::copy(&mut (&file).take(bytes), &mut std::io::sink())?;
+            ensure!(copied == bytes, "truncated in-flight bitmap");
+            map.bits[(index / 8) as usize] &= !(128 >> (index % 8));
+        }
+        let mut trailer = Vec::new();
+        file.take(37).read_to_end(&mut trailer)?;
+        if !trailer.is_empty()
+            && (trailer.len() != 36 || &trailer[..4] != b"A2RS" || trailer[4..] != identity)
+        {
+            return Err(failure(
+                8,
+                "source or validator changed; refusing to combine versions",
+            ));
+        }
+        map.identified = !trailer.is_empty();
         for i in (existing / map.width)..map.count() {
             if map.has(i) && map.offset(i + 1) > existing {
                 return Err(failure(8, "partial file shorter than saved progress"));
@@ -398,8 +418,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.width, 1024);
-        assert_eq!(c.completed(), 79 * 1024);
+        assert!(!c.identified);
+        assert_eq!(c.completed(), 77 * 1024);
+        assert!(!c.has(1) && !c.has(2));
         assert!(!c.has(79));
+    }
+
+    #[test]
+    fn validate_identity_after_in_flight_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy");
+        let mut bytes = include_bytes!("../tests/fixtures/load-nonBt-v0001.aria2").to_vec();
+        bytes.extend(*b"A2RS");
+        bytes.extend([3; 32]);
+        std::fs::write(&path, &bytes).unwrap();
+        let load = |tag| Control::load(&path, 81920, 81920, [tag; 32]);
+        let map = load(3).unwrap();
+        assert!(map.identified && map.has(0) && !map.has(1) && !map.has(2));
+        assert!(load(4).is_err());
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(load(3).is_err());
+        bytes.push(0);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load(3).is_err());
     }
 
     #[test]

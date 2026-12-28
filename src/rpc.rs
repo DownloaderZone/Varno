@@ -565,6 +565,44 @@ pub fn serve(manager: Manager, port: u16, secret: String) -> Result<u8> {
     serve_bound(manager, listener, secret)
 }
 
+async fn listen(listener: tokio::net::TcpListener, app: Router, manager: &Manager) -> Result<()> {
+    use hyper::server::conn::http1;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::service::TowerToHyperService;
+    use tokio::time::{interval, timeout};
+
+    let slots = Arc::new(Semaphore::new(64));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut tick = interval(Duration::from_millis(100));
+    while !manager.stopping() {
+        tokio::select! {
+            _ = tick.tick() => continue,
+            _ = tasks.join_next(), if !tasks.is_empty() => continue,
+            incoming = listener.accept() => {
+                let (stream, _) = incoming?;
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                let service = TowerToHyperService::new(app.clone());
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let connection = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .serve_connection(TokioIo::new(stream), service)
+                        .with_upgrades();
+                    // The upgrade hands WebSockets to their own bounded pool.
+                    let _ = timeout(Duration::from_secs(30), connection).await;
+                });
+            }
+        }
+    }
+    // Allow the shutdown response to flush without waiting for idle clients.
+    let _ = timeout(Duration::from_secs(1), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
 /// Serve a pre-bound loopback socket, allowing startup failures to reach the caller.
 pub fn serve_bound(
     manager: Manager,
@@ -593,14 +631,7 @@ pub fn serve_bound(
         let listener = tokio::net::TcpListener::from_std(listener)?;
         let engine = manager.clone();
         let runner = tokio::task::spawn_blocking(move || engine.run(true));
-        let stop = manager.clone();
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while !stop.stopping() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
-            .await;
+        let result = listen(listener, app, &manager).await;
         manager.shutdown();
         result?;
         runner.await?
@@ -620,6 +651,22 @@ mod tests {
             defaults: Arc::new(Mutex::new(options)),
             session_id: "fixture".into(),
         }
+    }
+
+    #[test]
+    fn queue_admission_is_atomic() {
+        let mut s = server();
+        let mut opts = s.defaults.lock().clone();
+        opts.max_pending_downloads = 2;
+        s.manager = Manager::new(opts.clone());
+        let job = Job::new(opts, vec!["https://example.org/x".into()]).unwrap();
+        s.manager.add(job.clone()).unwrap();
+        let batch = vec![job.clone(), job.clone()];
+        assert!(s.manager.enqueue_many(batch, None).is_err());
+        assert_eq!(s.manager.waiting().len(), 1);
+        s.manager.add(job.clone()).unwrap();
+        assert!(s.manager.add(job).is_err());
+        assert_eq!(s.manager.waiting().len(), 2);
     }
 
     #[test]

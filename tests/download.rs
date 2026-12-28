@@ -202,6 +202,22 @@ fn untrusted_checkpoint_is_replayed_even_with_checksum() {
 }
 
 #[test]
+#[cfg(unix)]
+fn output_ancestors_must_not_be_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Fixture::new(false);
+    let outside = tempfile::tempdir().unwrap();
+    let link = dir.path().join("alias");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    for target in [link.clone(), link.join("nested")] {
+        let mut options = server.options(&dir);
+        options.dir = target;
+        assert_ne!(run(options), 0);
+        assert_eq!(outside.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn saved_sessions_omit_url_userinfo() {
     let dir = tempfile::tempdir().unwrap();
     let args = ["varno", "--no-conf", "https://alice:private@example.org/x"];
@@ -211,6 +227,11 @@ fn saved_sessions_omit_url_userinfo() {
     manager.add(job).unwrap();
     let path = dir.path().join("session");
     manager.save(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
     let saved = fs::read_to_string(path).unwrap();
     assert!(saved.starts_with("https://example.org/x\n"));
 }
