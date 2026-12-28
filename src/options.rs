@@ -25,7 +25,7 @@ fn count(s: &str) -> Result<usize, String> {
 
 #[derive(Clone, Parser)]
 #[command(
-    name = "aria2c",
+    name = "varno",
     version,
     disable_version_flag = true,
     about,
@@ -97,7 +97,7 @@ pub struct Options {
     pub check_integrity: bool,
     #[arg(long, action=clap::ArgAction::Set, default_value_t=false, num_args=0..=1, require_equals=true, default_missing_value="true")]
     pub dry_run: bool,
-    #[arg(short='U', long, default_value=concat!("aria2/", env!("CARGO_PKG_VERSION")))]
+    #[arg(short='U', long, default_value=concat!("varno/", env!("CARGO_PKG_VERSION")))]
     pub user_agent: String,
     #[arg(long)]
     pub header: Vec<String>,
@@ -182,10 +182,12 @@ impl Options {
             candidates.push(p.clone());
         } else {
             if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-                candidates.push(home.join(".aria2/aria2.conf"));
                 let config = env::var_os("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| home.join(".config"));
+                candidates.push(config.join("varno/varno.conf"));
+                candidates.push(home.join(".varno/varno.conf"));
+                candidates.push(home.join(".aria2/aria2.conf"));
                 candidates.push(config.join("aria2/aria2.conf"));
             }
         }

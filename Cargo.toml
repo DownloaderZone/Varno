@@ -1,16 +1,26 @@
 [package]
-name = "aria2"
-version = "3.0.0"
+name = "varno"
+version = "3.1.0"
 repository = "https://github.com/DownloaderZone/aria2"
 readme = "README.md"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Segmented HTTP, FTP, SFTP and Metalink download manager"
-default-run = "aria2c"
+default-run = "varno"
+keywords = ["download", "http", "ftp", "sftp", "metalink"]
+categories = ["command-line-utilities", "network-programming"]
+
+[features]
+aria2c-compat = []
+
+[[bin]]
+name = "varno"
+path = "src/main.rs"
 
 [[bin]]
 name = "aria2c"
-path = "src/main.rs"
+path = "src/compat.rs"
+required-features = ["aria2c-compat"]
 
 [dependencies]
 anyhow = "1"

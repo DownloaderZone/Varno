@@ -227,7 +227,7 @@ impl Request<'_> {
                 .0;
             if code == 331 {
                 code = ftp
-                    .command(&format!("PASS {}", pass.as_deref().unwrap_or("aria2@")))
+                    .command(&format!("PASS {}", pass.as_deref().unwrap_or("varno@")))
                     .await?
                     .0;
             }

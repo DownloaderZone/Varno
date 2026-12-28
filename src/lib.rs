@@ -1,4 +1,4 @@
-//! Download engine for aria2c. No dependency on the legacy C++ implementation.
+//! Varno: a segmented download engine for HTTP(S), FTP, SFTP and Metalink.
 #![forbid(unsafe_code)]
 mod control;
 mod download;

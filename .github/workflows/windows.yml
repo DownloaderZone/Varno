@@ -38,14 +38,22 @@ jobs:
           rustup update stable --no-self-update
           rustup target add --toolchain stable "$TARGET"
       - name: Cross-compile on Linux
-        run: cargo +stable build --locked --release --bin aria2c --target "$TARGET"
+        run: cargo +stable build --locked --release --target "$TARGET"
       - name: Inspect executable and package
         run: |
-          cp "target/$TARGET/release/aria2c.exe" .
+          # Historical tags only build aria2c.exe.
+          if [ -f "target/$TARGET/release/varno.exe" ]; then
+            package=varno
+            cp "target/$TARGET/release/varno.exe" .
+            cp varno.exe aria2c.exe
+          else
+            package=aria2
+            cp "target/$TARGET/release/aria2c.exe" .
+          fi
           ${{ matrix.cpu }}-w64-mingw32-objdump -p aria2c.exe | grep 'DLL Name'
-          zip -9 "aria2-windows-${{ matrix.arch }}.zip" aria2c.exe README.md docs/benchmarks.svg COPYING AUTHORS
+          zip -9 "$package-windows-${{ matrix.arch }}.zip" *.exe README.md docs/benchmarks.svg COPYING AUTHORS
       - uses: actions/upload-artifact@v6
         with:
           name: windows-${{ matrix.arch }}
-          path: aria2-windows-${{ matrix.arch }}.zip
+          path: '*-windows-${{ matrix.arch }}.zip'
           if-no-files-found: error

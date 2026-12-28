@@ -1,11 +1,11 @@
-# aria2c v3.0.0
+# Varno
 
 **A segmented download manager for HTTP, HTTPS, FTP, SFTP and Metalink.**
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Build](#linux-build-and-verification) · [CLI](#cli) · [Migration](#rpc-and-migration-limits)
 
-Version 3 replaces the C++ engine and Autotools build in the DownloaderZone
-fork with a Rust library and the `aria2c` command. Parallel workers write
+Varno is the new name for Downloader Zone's Rust rewrite of aria2.
+The Rust library and command are both called `varno`. Parallel workers write
 directly to different offsets in the same file. You can combine mirrors,
 resume interrupted transfers, verify checksums and manage a queue over RPC.
 
@@ -14,11 +14,11 @@ resume interrupted transfers, verify checksums and manage a queue over RPC.
 With current stable Rust and a C toolchain installed:
 
 ```sh
-git clone --branch v3.0.0 https://github.com/DownloaderZone/aria2.git
-cd aria2
+git clone https://github.com/DownloaderZone/aria2.git varno
+cd varno
 cargo build --release --locked
-target/release/aria2c --version
-target/release/aria2c --no-conf -x4 -s4 -k4M -d downloads https://example.org/file.iso
+target/release/varno --version
+target/release/varno --no-conf -x4 -s4 -k4M -d downloads https://example.org/file.iso
 ```
 
 Replace the example URL with your file. `-x4` allows four connections to one
@@ -64,7 +64,7 @@ closures during range requests; all final file hashes matched.
 
 ## Architecture
 
-aria2c is a segmented download manager built with Cargo. The CLI, scheduler,
+Varno is a segmented download manager built with Cargo. The CLI, scheduler,
 range planning, file writes, progress files, checksum handling, Metalink parser
 and RPC dispatch are Rust. HTTP uses reqwest with rustls, FTP uses Tokio
 sockets, and SFTP uses russh and russh-sftp. The Cargo target has no
@@ -85,7 +85,7 @@ cargo check --all-targets --locked
 cargo test --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --locked
-target/release/aria2c --version
+target/release/varno --version
 ```
 
 The repository includes `Cargo.lock` for repeatable dependency resolution.
@@ -97,17 +97,19 @@ output filesystem, and verify the output checksum before recording results.
 ## CLI
 
 ```sh
-target/release/aria2c --no-conf -x4 -s4 -k4M -d downloads https://example.org/file
-target/release/aria2c --no-conf -c -o image.iso https://example.org/image.iso
-target/release/aria2c --no-conf -j3 -i queue.txt --save-session=pending.txt
-target/release/aria2c --no-conf -M files.meta4 --select-file=1,3-5 -V
+target/release/varno --no-conf -x4 -s4 -k4M -d downloads https://example.org/file
+target/release/varno --no-conf -c -o image.iso https://example.org/image.iso
+target/release/varno --no-conf -j3 -i queue.txt --save-session=pending.txt
+target/release/varno --no-conf -M files.meta4 --select-file=1,3-5 -V
 ```
 
 URI arguments are mirrors of one file unless `-Z` is set. Input files use
 one job per line, tab-separated mirrors and indented per-job options.
 `-P` expands numeric ranges, letter ranges and brace lists. Use `--help`
-for the implemented flags. Config is read from `--conf-path`, otherwise
-`~/.aria2/aria2.conf` or the XDG config directory. CLI settings override
+for the implemented flags. Use `--conf-path` to specify a config file.
+Otherwise Varno looks in `$XDG_CONFIG_HOME/varno/varno.conf` (default
+`~/.config/varno/varno.conf`), then `~/.varno/varno.conf`, then the
+legacy aria2 locations. CLI settings override
 scalar config values. Use `--no-conf` when trying the Rust build alongside
 an existing installation with other options.
 
@@ -146,13 +148,19 @@ Reload the original Metalink to retain its piece hashes.
 
 ## RPC and migration limits
 
-Set `ARIA2_RPC_SECRET` in the server environment, then start with
+Set `VARNO_RPC_SECRET` in the server environment, then start with
 `--enable-rpc`. JSON-RPC over HTTP POST and WebSocket uses `/jsonrpc`;
 XML-RPC uses `/rpc`. The listener binds to `127.0.0.1:6800` by default.
 Supply `token:<secret>` as the first parameter, including within each
 `system.multicall` item. Use `system.listMethods` to discover methods.
 Use a private SSH tunnel for remote clients. RPC grants filesystem write
 access as the process user; run it under an unprivileged account.
+
+The v3.0.0 release predates the rename. Build from the current branch for
+`varno`. To also build the legacy `aria2c` command, run
+`cargo build --locked --release --features aria2c-compat`. Avoid installing
+that alias over an existing system `aria2c`. The `aria2.*` RPC methods,
+`.aria2` sidecars and `ARIA2_RPC_SECRET` fallback remain available.
 
 | Migrating from the C++ fork | v3.0.0 |
 |:--|:--|

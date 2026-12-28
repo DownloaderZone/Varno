@@ -1,6 +1,5 @@
 //! Local-only integration tests. The fixture rejects unexpected requests and
 //! records what the client actually sent, including each requested range.
-use aria2::{jobs, Manager, Options};
 use clap::Parser;
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +13,7 @@ use std::{
     thread,
     time::Duration,
 };
+use varno::{jobs, Manager, Options};
 
 const DATA: &[u8] = b"0123456789abcdefghijklmnopq";
 
@@ -85,7 +85,7 @@ impl Fixture {
 
     fn options(&self, dir: &tempfile::TempDir) -> Options {
         Options::try_parse_from([
-            "aria2c",
+            "varno",
             "--no-conf",
             "--no-proxy=*",
             "--no-netrc",
@@ -207,7 +207,7 @@ fn passive_ftp_resume() {
                 write!(socket, "{reply}\r\n").unwrap();
             };
             exchange("USER anonymous", "331 password");
-            exchange("PASS aria2@", "230 logged in");
+            exchange("PASS varno@", "230 logged in");
             exchange("TYPE I", "200 binary");
             exchange("SIZE file", &format!("213 {}", DATA.len()));
             if probe {
@@ -224,7 +224,7 @@ fn passive_ftp_resume() {
         }
     });
     let opts = Options::try_parse_from([
-        "aria2c",
+        "varno",
         "--no-conf",
         "--no-netrc",
         "-c",

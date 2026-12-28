@@ -123,36 +123,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aria2"
-version = "3.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "clap",
- "cookie_store",
- "ctrlc",
- "daemonize",
- "fs2",
- "getrandom 0.3.4",
- "hex",
- "md-5",
- "parking_lot",
- "percent-encoding",
- "reqwest",
- "reqwest_cookie_store",
- "roxmltree",
- "russh",
- "russh-sftp",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "async-compression"
 version = "0.4.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3065,6 +3035,36 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "varno"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "cookie_store",
+ "ctrlc",
+ "daemonize",
+ "fs2",
+ "getrandom 0.3.4",
+ "hex",
+ "md-5",
+ "parking_lot",
+ "percent-encoding",
+ "reqwest",
+ "reqwest_cookie_store",
+ "roxmltree",
+ "russh",
+ "russh-sftp",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "version_check"
