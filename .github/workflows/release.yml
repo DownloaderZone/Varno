@@ -122,10 +122,11 @@ jobs:
           version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           git archive --prefix="varno-$version/" -o "dist/varno-$version.tar.gz" HEAD
-          # Only include native-tested executables in the stable manifest.
+          # Apple Silicon remains a preview pending native validation.
           mkdir stable
           cp "dist/varno-$version.tar.gz" dist/varno-linux-{amd64,arm64}.tar.gz stable/
-          (cd stable && sha256sum *.tar.gz > SHA256SUMS)
+          cp dist/varno-windows-{amd64,x86}.zip stable/
+          (cd stable && sha256sum *.tar.gz *.zip > SHA256SUMS)
           (cd dist && sha256sum *.tar.gz *.zip > PREVIEW-SHA256SUMS)
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
@@ -181,7 +182,7 @@ jobs:
               --source-digest "$GITHUB_SHA"
           done
           sha256sum --check --strict SHA256SUMS
-          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz)
+          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz varno-windows-amd64.zip varno-windows-x86.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
 
   publish:
@@ -207,6 +208,6 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$GITHUB_SHA"
           sha256sum --check --strict SHA256SUMS
-          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz)
+          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz varno-windows-amd64.zip varno-windows-x86.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes SHA256SUMS "${files[@]}"

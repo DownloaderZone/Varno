@@ -233,10 +233,11 @@ The Apple Silicon binary is cross-compiled on an Intel Mac. CI checks
 the ARM64 architecture with `lipo` and runs the Rust tests on the Intel host.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
-The stable asset list is limited to source and native-tested Linux AMD64
-and ARM64 packages. Cross-compiled macOS and Windows packages are CI
-previews pending tests on the target OS and architecture. Wine and Intel
-macOS runs provide partial coverage only. An approval-gated publication
+The stable asset list includes source, Linux AMD64 and ARM64, and Windows
+AMD64 and x86. Both Windows builds passed 32 tests each on Windows 10 x64;
+the x86 tests ran under WoW64. Windows builds use Rust 1.100.1 after startup
+failures with the 1.101.0 GNU builds. The macOS ARM64 package remains a CI
+preview pending native Apple Silicon validation. An approval-gated publication
 has not been exercised. A ten-minute CI run cannot verify 24-hour stability.
 
 The v3.0.0 release predates the rename. Build from the current branch for
