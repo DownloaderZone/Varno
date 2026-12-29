@@ -1,4 +1,5 @@
 """CLI recovery and RPC endurance checks for Linux and macOS."""
+import gzip
 import hashlib
 import json
 import os
@@ -19,6 +20,11 @@ BIN = Path(sys.argv[1]).resolve()
 blocked = threading.Event()
 release = threading.Event()
 proxy_auth = []
+range_started = threading.Event()
+range_release = threading.Event()
+range_requests = []
+encoded_requests = []
+compressed = gzip.compress(DATA, compresslevel=1)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,11 +42,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_HEAD(self):
+        if self.path in ("/gzip", "/forced-gzip"):
+            encoded_requests.append(self.headers.get("Accept-Encoding"))
+            self.send_response(200)
+            if self.path == "/forced-gzip":
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(compressed)))
+            else:
+                self.send_header("Content-Length", str(len(DATA)))
+            self.end_headers()
+            return
         if self.path.startswith("http://"):
             proxy_auth.append("Proxy-Authorization" in self.headers)
         self.headers_for(0, len(DATA))
 
     def do_GET(self):
+        if self.path in ("/gzip", "/forced-gzip"):
+            encoded_requests.append(self.headers.get("Accept-Encoding"))
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(compressed)))
+            self.end_headers()
+            self.wfile.write(compressed)
+            return
+        if self.path == "/soak-0":
+            range_requests.append((self.headers.get("Range"), self.headers.get("Accept-Encoding")))
+            range_started.set()
+            range_release.wait(10)
         if self.path == "/broken":
             self.send_error(503)
             return
@@ -76,7 +104,8 @@ def soak(root, base, port, seconds):
     env = dict(os.environ, VARNO_RPC_SECRET=token)
     cmd = [BIN, "--no-conf", "--no-netrc", "--no-proxy=*", "--quiet", "--enable-rpc",
            f"--rpc-listen-port={port}", "--max-download-result=32", "-j4", "-s3",
-           "-x3", "-k128K", "--piece-length=64K", f"--checksum=sha-256={SHA}"]
+           "-x3", "-k128K", "--piece-length=64K", "--http-accept-gzip=true",
+           f"--checksum=sha-256={SHA}"]
     endpoint = f"http://127.0.0.1:{port}/jsonrpc"
 
     def call(method, *args):
@@ -103,7 +132,14 @@ def soak(root, base, port, seconds):
         while time.monotonic() - start < seconds:
             batch = [f"soak-{count+i}" for i in range(8)]
             for name in batch:
-                call("addUri", [base + name])
+                gid = call("addUri", [base + name])
+                if name == "soak-0":
+                    try:
+                        assert range_started.wait(5)
+                        info = call("tellStatus", gid)
+                        assert info["status"] == "active" and int(info["totalLength"]) == len(DATA)
+                    finally:
+                        range_release.set()
             count += len(batch)
             deadline = time.monotonic() + 30
             while True:
@@ -113,6 +149,9 @@ def soak(root, base, port, seconds):
                 assert time.monotonic() < deadline, stats
                 time.sleep(0.05)
             assert int(stats["numStopped"]) <= 32
+            if count == 8:
+                assert len(range_requests) >= 2, range_requests
+                assert all(span and enc == "identity" for span, enc in range_requests)
             for name in batch:
                 path = root / name
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA
@@ -172,6 +211,12 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
     assert proxy_auth == [False, True]
     cmd = [BIN, "--no-conf", "--no-netrc", "--no-proxy=*", "-m1", "--piece-length=64K",
            f"--checksum=sha-256={SHA}"]
+    for name in ("gzip", "forced-gzip"):
+        encoded_requests.clear()
+        subprocess.run([*cmd, "--http-accept-gzip=true", base + name], cwd=root,
+                       timeout=15, check=True)
+        assert encoded_requests[0] == "identity" and "gzip" in encoded_requests[1]
+        assert (root / name).read_bytes() == DATA
     with subprocess.Popen(cmd + [base + "kill"], cwd=root) as child:
         try:
             assert blocked.wait(10)

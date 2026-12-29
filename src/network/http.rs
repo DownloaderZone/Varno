@@ -89,6 +89,12 @@ impl Metadata {
 }
 
 impl Request<'_> {
+    pub(super) fn accept_compression(&self) -> bool {
+        // Probe the size of the output bytes. Ranges and strong validators
+        // must refer to that same representation, even when gzip is enabled.
+        self.opts.http_accept_gzip && !self.head && self.span.is_none() && self.etag.is_none()
+    }
+
     pub(super) fn http_client(
         &self,
         jar: Arc<CookieStoreMutex>,
@@ -102,8 +108,8 @@ impl Request<'_> {
             .cookie_provider(jar)
             .connect_timeout(Duration::from_secs(o.connect_timeout))
             .read_timeout(Duration::from_secs(o.timeout))
-            .gzip(o.http_accept_gzip)
-            .deflate(o.http_accept_gzip);
+            .gzip(self.accept_compression())
+            .deflate(self.accept_compression());
         if o.disable_ipv6 {
             b = b.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         }
@@ -194,7 +200,7 @@ impl Request<'_> {
             if self.head && o.enable_metalink {
                 q = q.header("want-digest", "sha-512, sha-256");
             }
-            if !o.http_accept_gzip {
+            if !self.accept_compression() {
                 q = q.header("accept-encoding", "identity");
             }
             if let Some(s) = &self.span {
@@ -257,7 +263,7 @@ impl Request<'_> {
                     return Err(failure(8, "remote ETag changed during transfer"));
                 }
             }
-            if !self.head && !o.http_accept_gzip {
+            if !self.head {
                 let length = self.span.as_ref().map(|s| s.end - s.start).or(self.total);
                 if let (Some(expected), Some(actual)) = (length, meta.size) {
                     if actual != expected {
@@ -268,17 +274,19 @@ impl Request<'_> {
             if !same {
                 meta.duplicates.clear();
             }
-            if o.http_accept_gzip {
+            if headers
+                .get("content-encoding")
+                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                if !self.head {
+                    return Err(failure(22, "unsupported content encoding"));
+                }
+                // Some origins ignore identity. Their wire size and validators
+                // cannot describe the decoded output or its byte offsets.
                 meta.ranges = false;
                 meta.size = None;
                 meta.digest = None;
-            }
-            if headers
-                .get("content-encoding")
-                .is_some_and(|v| v != "identity")
-                && !self.head
-            {
-                return Err(failure(22, "unsupported content encoding"));
+                meta.etag = None;
             }
             if !self.head {
                 while let Some(chunk) = response

@@ -38,7 +38,8 @@ pub(crate) struct Request<'a> {
 // Each transfer worker drives its own I/O; no background thread pool per lane.
 pub(crate) struct Client {
     runtime: Runtime,
-    http: Option<reqwest::Client>,
+    // Keep automatic decompression out of byte-range responses.
+    http: [Option<reqwest::Client>; 2],
     cookies: Option<Arc<CookieStoreMutex>>,
 }
 
@@ -48,7 +49,7 @@ impl Client {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
-            http: None,
+            http: [None, None],
             cookies: None,
         })
     }
@@ -155,15 +156,16 @@ impl Request<'_> {
             consume(data)
         };
         let http = matches!(self.url.scheme(), "http" | "https");
-        if http && client.http.is_none() {
+        let mode = usize::from(self.accept_compression());
+        if http && client.http[mode].is_none() {
             let jar = client.cookies(self.opts)?;
-            client.http = Some(self.http_client(jar, true)?);
+            client.http[mode] = Some(self.http_client(jar, true)?);
         }
         let result = client.runtime.block_on(async {
             let transfer = async {
                 if http {
                     self.http(
-                        client.http.as_ref().context("missing HTTP client")?,
+                        client.http[mode].as_ref().context("missing HTTP client")?,
                         &mut write,
                     )
                     .await

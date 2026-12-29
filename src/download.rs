@@ -581,7 +581,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
     let (primary, mut meta) = probe(entry, &mut easy)?;
     let mut urls = job.sources.clone();
     let mut http_digest = None;
-    if opts.enable_metalink && !opts.http_accept_gzip {
+    if opts.enable_metalink {
         if job.integrity.whole.is_none() {
             http_digest = meta.digest.take();
         }
@@ -733,9 +733,7 @@ pub(crate) fn run(manager: &Manager, entry: &Entry) -> Result<()> {
             break;
         }
     }
-    let ranges = total.is_some()
-        && !opts.http_accept_gzip
-        && (completed > 0 || (meta.ranges && sources.len() > 1));
+    let ranges = total.is_some() && (completed > 0 || (meta.ranges && sources.len() > 1));
     if !ranges && completed > 0 && Some(completed) != total {
         return Err(failure(8, "cannot resume encoded data"));
     }

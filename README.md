@@ -143,7 +143,10 @@ an existing installation with other options.
 
 HTTP ranges are checked against the requested offsets and total length
 before writing. Servers that ignore parallel ranges trigger a single-stream
-restart for a fresh download. Compressed transfers use a single stream.
+restart for a fresh download. With `--http-accept-gzip=true`, Varno requests
+uncompressed metadata and byte ranges so servers can report the output size
+and serve parallel downloads. Full downloads without a strong ETag can use
+gzip or deflate. A compressed stream alone may have no known decoded size.
 SFTP requires an existing OpenSSH `known_hosts` file at `~/.ssh/known_hosts`
 or `--ssh-known-hosts`. Use `--ssh-private-key` for key authentication.
 FTP uses passive binary mode. FTP and SFTP currently require direct
