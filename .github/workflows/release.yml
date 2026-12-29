@@ -43,7 +43,7 @@ jobs:
         env:
           VARNO_TEST_ENOSPC: '1'
       - run: bash tests/sftp.sh target/debug/varno
-      - run: cargo +stable package --locked --no-verify
+      - run: cargo +stable publish --locked --dry-run
       - if: always()
         run: cargo +stable fmt --all --check
 
@@ -51,6 +51,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: check
     strategy:
+      fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.linux_runners_only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
@@ -95,14 +96,44 @@ jobs:
           path: varno-${{ env.ARCH }}.tar.gz
           if-no-files-found: error
 
+  apple-native:
+    if: github.event_name == 'workflow_dispatch' && !inputs.linux_runners_only
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: macos-arm64
+          path: package
+      - name: Validate packaged binary on Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          rustup update stable --no-self-update
+          rustc +stable -vV | grep 'host: aarch64-apple-darwin'
+          tar xzf package/varno-macos-arm64.tar.gz -C package
+          lipo package/varno -verify_arch arm64
+          package/varno --version
+          package/aria2c --version
+          cargo +stable test --locked --all-targets --all-features
+          python3 tests/linux_recovery.py package/varno 600
+
   windows:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/hardening'
     needs: check
     uses: ./.github/workflows/windows.yml
 
   provenance:
-    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/hardening')
-    needs: [audit, build, windows]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/hardening') &&
+      needs.audit.result == 'success' && needs.build.result == 'success' &&
+      needs.windows.result == 'success' &&
+      (inputs.linux_runners_only || needs.apple-native.result == 'success')
+    needs: [audit, build, windows, apple-native]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -122,25 +153,20 @@ jobs:
           version=$(cargo metadata --no-deps --locked --format-version=1 | jq -r '.packages[0].version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           git archive --prefix="varno-$version/" -o "dist/varno-$version.tar.gz" HEAD
-          # Apple Silicon remains a preview pending native validation.
-          mkdir stable
-          cp "dist/varno-$version.tar.gz" dist/varno-linux-{amd64,arm64}.tar.gz stable/
-          cp dist/varno-windows-{amd64,x86}.zip stable/
-          (cd stable && sha256sum *.tar.gz *.zip > SHA256SUMS)
-          (cd dist && sha256sum *.tar.gz *.zip > PREVIEW-SHA256SUMS)
+          cd dist
+          files=("varno-$version.tar.gz" varno-linux-{amd64,arm64}.tar.gz)
+          if [[ '${{ inputs.linux_runners_only }}' != true ]]; then
+            files+=(varno-macos-arm64.tar.gz)
+          fi
+          files+=(varno-windows-{amd64,x86}.zip)
+          sha256sum "${files[@]}" > SHA256SUMS
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
-          subject-path: |
-            dist/*
-            stable/SHA256SUMS
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: preview-packages
-          path: dist/*
+          subject-path: dist/*
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: verified-release
-          path: stable/*
+          path: dist/*
     outputs:
       version: ${{ steps.assemble.outputs.version }}
 
@@ -151,21 +177,6 @@ jobs:
       contents: read
       attestations: read
     steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: preview-packages
-          path: preview
-      - name: Verify preview build provenance
-        working-directory: preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for file in *; do
-            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-digest "$GITHUB_SHA"
-          done
-          sha256sum --check --strict PREVIEW-SHA256SUMS
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: verified-release
@@ -182,7 +193,11 @@ jobs:
               --source-digest "$GITHUB_SHA"
           done
           sha256sum --check --strict SHA256SUMS
-          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz varno-windows-amd64.zip varno-windows-x86.zip)
+          files=("varno-$VERSION.tar.gz" varno-linux-{amd64,arm64}.tar.gz)
+          if [[ '${{ inputs.linux_runners_only }}' != true ]]; then
+            files+=(varno-macos-arm64.tar.gz)
+          fi
+          files+=(varno-windows-{amd64,x86}.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
 
   publish:
@@ -208,6 +223,6 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$GITHUB_SHA"
           sha256sum --check --strict SHA256SUMS
-          files=("varno-$VERSION.tar.gz" varno-linux-amd64.tar.gz varno-linux-arm64.tar.gz varno-windows-amd64.zip varno-windows-x86.zip)
+          files=("varno-$VERSION.tar.gz" varno-linux-{amd64,arm64}.tar.gz varno-macos-arm64.tar.gz varno-windows-{amd64,x86}.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes SHA256SUMS "${files[@]}"

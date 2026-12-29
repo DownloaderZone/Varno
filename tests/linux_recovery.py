@@ -1,4 +1,4 @@
-"""Linux CI: interrupt a real CLI process and impose a kernel file size limit."""
+"""CLI recovery and RPC endurance checks for Linux and macOS."""
 import hashlib
 import json
 import os
@@ -117,11 +117,20 @@ def soak(root, base, port, seconds):
                 path = root / name
                 assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA
                 path.unlink()
-            status = (proc / "status").read_text()
-            rss = int(status.split("VmRSS:")[1].split()[0])
-            high_water = int(status.split("VmHWM:")[1].split()[0])
-            threads = int(status.split("Threads:")[1].split()[0])
-            fds = len(list((proc / "fd").iterdir()))
+            if sys.platform == "darwin":
+                pid = str(child.pid)
+                rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", pid]))
+                high_water = max(peak_rss, rss)
+                threads = len(subprocess.check_output(["ps", "-M", "-p", pid]).splitlines()) - 1
+                files = subprocess.check_output(["lsof", "-nP", "-a", "-p", pid, "-Ff"])
+                fds = sum(line.startswith(b"f") and line[1:].isdigit() for line in files.splitlines())
+                assert threads > 0 and fds > 0
+            else:
+                status = (proc / "status").read_text()
+                rss = int(status.split("VmRSS:")[1].split()[0])
+                high_water = int(status.split("VmHWM:")[1].split()[0])
+                threads = int(status.split("Threads:")[1].split()[0])
+                fds = len(list((proc / "fd").iterdir()))
             peak_rss, peak_fds = max(peak_rss, rss), max(peak_fds, fds)
             peak_threads = max(peak_threads, threads)
             assert high_water < 128 * 1024 and fds < 128 and threads < 64, (high_water, fds, threads)
@@ -171,6 +180,20 @@ with tempfile.TemporaryDirectory() as directory, Fixture(("127.0.0.1", 0), Handl
             child.kill()
             child.wait(timeout=5)
             release.set()
+
+    if sys.platform == "darwin":
+        subprocess.run([*cmd, "-c", "--save-session=session", base + "kill"],
+                       cwd=root, timeout=30, check=True)
+        assert hashlib.sha256((root / "kill").read_bytes()).hexdigest() == SHA
+        assert not (root / "kill.aria2").exists()
+        assert (root / "session").stat().st_mode & 0o077 == 0
+        if len(sys.argv) > 2:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            soak(root, base, port, int(sys.argv[2]))
+        server.shutdown()
+        sys.exit(0)
 
     limited = ["prlimit", "--fsize=262144", "--", *cmd, base + "limited"]
     result = subprocess.run(limited, cwd=root, timeout=15)

@@ -229,16 +229,22 @@ Linux CI runs `cargo audit --deny warnings`, strict Clippy, Rust tests,
 loopback OpenSSH transfers and recovery checks including a full tmpfs.
 Manual release rehearsals also run a ten-minute RPC download workload
 and verify GitHub attestations for the archives and `SHA256SUMS`.
-The Apple Silicon binary is cross-compiled on an Intel Mac. CI checks
-the ARM64 architecture with `lipo` and runs the Rust tests on the Intel host.
+The Apple Silicon binary is cross-compiled on an Intel Mac. Full rehearsals
+require a native ARM64 Mac to extract the actual archive, run the Rust tests,
+and check resume, private session permissions and ten minutes of RPC transfers.
+CI also runs `cargo publish --locked --dry-run` to verify the crate locally.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
-The stable asset list includes source, Linux AMD64 and ARM64, and Windows
+The stable asset list includes source, Linux AMD64 and ARM64, macOS ARM64 and Windows
 AMD64 and x86. Both Windows builds passed 32 tests each on Windows 10 x64;
 the x86 tests ran under WoW64. Windows builds use Rust 1.100.1 after startup
-failures with the 1.101.0 GNU builds. The macOS ARM64 package remains a CI
-preview pending native Apple Silicon validation. An approval-gated publication
-has not been exercised. A ten-minute CI run cannot verify 24-hour stability.
+failures with the 1.101.0 GNU builds. An approval-gated publication has not
+been exercised.
+
+On Ubuntu AMD64, the earlier `a7175199` build verified 68,008 files in a
+24-hour loopback RPC run. Peak sampled idle RSS was 18,116 KiB, with seven
+open file descriptors and a clean shutdown. This result predates the final
+hardening changes.
 
 The v3.0.0 release predates the rename. Build from the current branch for
 `varno`. To also build the legacy `aria2c` command, run
