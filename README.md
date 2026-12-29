@@ -229,13 +229,13 @@ Linux CI runs `cargo audit --deny warnings`, strict Clippy, Rust tests,
 loopback OpenSSH transfers and recovery checks including a full tmpfs.
 Manual release rehearsals also run a ten-minute RPC download workload
 and verify GitHub attestations for the archives and `SHA256SUMS`.
-The Apple Silicon binary is cross-compiled on an Intel Mac. Full rehearsals
-require a native ARM64 Mac to extract the actual archive, run the Rust tests,
+The optional `include_macos` input adds an Apple Silicon binary cross-compiled
+on an Intel Mac. It requires a native ARM64 Mac to extract the archive, run the Rust tests,
 and check resume, private session permissions and ten minutes of RPC transfers.
 CI also runs `cargo publish --locked --dry-run` to verify the crate locally.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
-The stable asset list includes source, Linux AMD64 and ARM64, macOS ARM64 and Windows
+The default release includes source, Linux AMD64 and ARM64, and Windows
 AMD64 and x86. Both Windows builds passed 32 tests each on Windows 10 x64;
 the x86 tests ran under WoW64. Windows builds use Rust 1.100.1 after startup
 failures with the 1.101.0 GNU builds. An approval-gated publication has not

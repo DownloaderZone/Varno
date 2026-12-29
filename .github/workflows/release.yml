@@ -6,8 +6,8 @@ on:
         description: Publish after verification and approval (master only)
         type: boolean
         default: false
-      linux_runners_only:
-        description: Rehearse Linux and Windows packages only (cannot publish)
+      include_macos:
+        description: Include macOS ARM64 and require native Apple Silicon validation
         type: boolean
         default: false
   pull_request:
@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.linux_runners_only && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26-intel"]') }}
+        os: ${{ fromJSON(inputs.include_macos && '["ubuntu-24.04","ubuntu-24.04-arm","macos-26-intel"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
     runs-on: ${{ matrix.os }}
     env:
       ARCH: ${{ matrix.os == 'ubuntu-24.04' && 'linux-amd64' || matrix.os == 'ubuntu-24.04-arm' && 'linux-arm64' || 'macos-arm64' }}
@@ -97,7 +97,7 @@ jobs:
           if-no-files-found: error
 
   apple-native:
-    if: github.event_name == 'workflow_dispatch' && !inputs.linux_runners_only
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
     needs: build
     runs-on: macos-26
     timeout-minutes: 45
@@ -132,7 +132,7 @@ jobs:
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/hardening') &&
       needs.audit.result == 'success' && needs.build.result == 'success' &&
       needs.windows.result == 'success' &&
-      (inputs.linux_runners_only || needs.apple-native.result == 'success')
+      (!inputs.include_macos || needs.apple-native.result == 'success')
     needs: [audit, build, windows, apple-native]
     runs-on: ubuntu-24.04
     permissions:
@@ -155,7 +155,7 @@ jobs:
           git archive --prefix="varno-$version/" -o "dist/varno-$version.tar.gz" HEAD
           cd dist
           files=("varno-$version.tar.gz" varno-linux-{amd64,arm64}.tar.gz)
-          if [[ '${{ inputs.linux_runners_only }}' != true ]]; then
+          if [[ '${{ inputs.include_macos }}' == true ]]; then
             files+=(varno-macos-arm64.tar.gz)
           fi
           files+=(varno-windows-{amd64,x86}.zip)
@@ -171,6 +171,7 @@ jobs:
       version: ${{ steps.assemble.outputs.version }}
 
   verify:
+    if: "!cancelled() && needs.provenance.result == 'success'"
     needs: provenance
     runs-on: ubuntu-24.04
     permissions:
@@ -194,14 +195,17 @@ jobs:
           done
           sha256sum --check --strict SHA256SUMS
           files=("varno-$VERSION.tar.gz" varno-linux-{amd64,arm64}.tar.gz)
-          if [[ '${{ inputs.linux_runners_only }}' != true ]]; then
+          if [[ '${{ inputs.include_macos }}' == true ]]; then
             files+=(varno-macos-arm64.tar.gz)
           fi
           files+=(varno-windows-{amd64,x86}.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
 
   publish:
-    if: inputs.publish && !inputs.linux_runners_only && github.ref == 'refs/heads/master'
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      inputs.publish && github.ref == 'refs/heads/master' &&
+      needs.provenance.result == 'success' && needs.verify.result == 'success'
     needs: [provenance, verify]
     runs-on: ubuntu-24.04
     environment: release
@@ -223,6 +227,10 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$GITHUB_SHA"
           sha256sum --check --strict SHA256SUMS
-          files=("varno-$VERSION.tar.gz" varno-linux-{amd64,arm64}.tar.gz varno-macos-arm64.tar.gz varno-windows-{amd64,x86}.zip)
+          files=("varno-$VERSION.tar.gz" varno-linux-{amd64,arm64}.tar.gz)
+          if [[ '${{ inputs.include_macos }}' == true ]]; then
+            files+=(varno-macos-arm64.tar.gz)
+          fi
+          files+=(varno-windows-{amd64,x86}.zip)
           sha256sum "${files[@]}" | diff -u SHA256SUMS -
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes SHA256SUMS "${files[@]}"
