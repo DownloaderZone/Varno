@@ -3038,7 +3038,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "varno"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "active-rpc-key-acl",
  "anyhow",
@@ -3052,6 +3052,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "ipnet",
  "md-5",
  "parking_lot",
  "percent-encoding",

@@ -126,7 +126,10 @@ impl Request<'_> {
             }
             b = b.identity(reqwest::Identity::from_pem(&pem)?);
         }
-        if o.no_proxy.is_some()
+        if bypass_all(o) {
+            // The proxy matcher's domain wildcard does not cover IP literals.
+            b = b.no_proxy();
+        } else if o.no_proxy.is_some()
             || o.all_proxy.is_some()
             || o.http_proxy.is_some()
             || o.https_proxy.is_some()

@@ -15,6 +15,12 @@ use url::Url;
 mod files;
 mod http;
 
+fn bypass_all(opts: &Options) -> bool {
+    opts.no_proxy
+        .as_deref()
+        .is_some_and(|list| list.split(',').any(|s| s.trim() == "*"))
+}
+
 #[derive(Default)]
 pub(crate) struct Metadata {
     pub size: Option<u64>,

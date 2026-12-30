@@ -1,6 +1,6 @@
 [package]
 name = "varno"
-version = "3.1.0"
+version = "3.2.0"
 repository = "https://github.com/DownloaderZone/Varno"
 readme = "README.md"
 edition = "2021"
@@ -38,6 +38,7 @@ getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+ipnet = "2"
 md-5 = "0.10"
 parking_lot = "0.12"
 percent-encoding = "2"

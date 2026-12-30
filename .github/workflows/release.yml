@@ -39,6 +39,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo +stable test --locked --all-targets --all-features
+      - run: python3 tests/cli_flags.py target/debug/varno
       - run: python3 tests/linux_recovery.py target/debug/varno 3
         env:
           VARNO_TEST_ENOSPC: '1'

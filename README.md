@@ -114,7 +114,13 @@ cargo test --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --locked
 target/release/varno --version
+python3 tests/cli_flags.py target/release/varno
+python3 tests/linux_recovery.py target/release/varno 3
 ```
+
+The standalone flag tests use Python 3, OpenSSL and IPv4/IPv6 loopback.
+Run `bash tests/sftp.sh target/release/varno` on a disposable Linux runner
+with OpenSSH and sudo for the SFTP key and host verification checks.
 
 The repository includes `Cargo.lock` for repeatable dependency resolution.
 Tests under `tests/` serve deterministic bytes over loopback. Unit tests use
@@ -150,7 +156,9 @@ gzip or deflate. A compressed stream alone may have no known decoded size.
 SFTP requires an existing OpenSSH `known_hosts` file at `~/.ssh/known_hosts`
 or `--ssh-known-hosts`. Use `--ssh-private-key` for key authentication.
 FTP uses passive binary mode. FTP and SFTP currently require direct
-connections. Cookie files use `cookie_store` JSON; legacy Netscape cookie
+connections. With a proxy configured, use `--no-proxy` for direct destinations
+(comma-separated domains, IP addresses or CIDR networks). `--no-proxy='*'`
+bypasses all proxies. Cookie files use `cookie_store` JSON; legacy Netscape cookie
 files need conversion. Each job maintains its own cookie jar, so separate
 jobs writing one cookie file can overwrite each other's updates.
 
@@ -229,7 +237,8 @@ socket binding. For service managers, run in the foreground.
 ## Release checks
 
 Linux CI runs `cargo audit --deny warnings`, strict Clippy, Rust tests,
-loopback OpenSSH transfers and recovery checks including a full tmpfs.
+standalone CLI checks, loopback OpenSSH transfers and recovery checks
+including a full tmpfs.
 Manual release rehearsals also run a ten-minute RPC download workload
 and verify GitHub attestations for the archives and `SHA256SUMS`.
 The optional `include_macos` input adds an Apple Silicon binary cross-compiled
@@ -239,10 +248,9 @@ CI also runs `cargo publish --locked --dry-run` to verify the crate locally.
 Publication requires an explicit `publish` input on `master` and approval
 in the `release` environment. No packages are published by a push.
 The default release includes source, Linux AMD64 and ARM64, and Windows
-AMD64 and x86. Both Windows builds passed 32 tests each on Windows 10 x64;
+AMD64 and x86. The v3.1.0 Windows builds passed 32 tests each on Windows 10 x64;
 the x86 tests ran under WoW64. Windows builds use Rust 1.100.1 after startup
-failures with the 1.101.0 GNU builds. An approval-gated publication has not
-been exercised.
+failures with the 1.101.0 GNU builds.
 
 On Ubuntu AMD64, the earlier `a7175199` build verified 68,008 files in a
 24-hour loopback RPC run. Peak sampled idle RSS was 18,116 KiB, with seven

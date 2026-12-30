@@ -94,6 +94,34 @@ impl Ftp {
     }
 }
 
+fn direct_host(host: &str, list: &str) -> bool {
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    list.split(',').any(|part| {
+        let rule = part.trim();
+        if let Ok(net) = rule.parse::<ipnet::IpNet>() {
+            return ip.is_some_and(|addr| net.contains(&addr));
+        }
+        if let Ok(addr) = rule.parse::<std::net::IpAddr>() {
+            return ip == Some(addr);
+        }
+        if ip.is_some() {
+            return false;
+        }
+        let domain = rule.trim_start_matches('.');
+        let mut suffix = host;
+        while !suffix.is_empty() {
+            if suffix.eq_ignore_ascii_case(domain) {
+                return true;
+            }
+            let Some((_, rest)) = suffix.split_once('.') else {
+                break;
+            };
+            suffix = rest;
+        }
+        false
+    })
+}
+
 impl Request<'_> {
     async fn copy_file(
         &self,
@@ -125,20 +153,21 @@ impl Request<'_> {
         write: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Metadata> {
         let o = self.opts;
-        ensure!(
-            o.ftp_proxy
-                .as_ref()
-                .or(o.all_proxy.as_ref())
-                .is_none_or(String::is_empty)
-                || o.no_proxy.as_deref() == Some("*"),
-            "FTP and SFTP require a direct connection"
-        );
-        let ssh = self.url.scheme() == "sftp";
         let host = self
             .url
             .host_str()
             .context("missing host")?
             .trim_matches(['[', ']']);
+        ensure!(
+            o.ftp_proxy
+                .as_ref()
+                .or(o.all_proxy.as_ref())
+                .is_none_or(String::is_empty)
+                || bypass_all(o)
+                || o.no_proxy.as_deref().is_some_and(|s| direct_host(host, s)),
+            "FTP and SFTP require a direct connection"
+        );
+        let ssh = self.url.scheme() == "sftp";
         let port = self.url.port().unwrap_or(if ssh { 22 } else { 21 });
         let path = decode(self.url.path())?;
         let (user, pass) = self.credentials(false)?;
@@ -280,5 +309,27 @@ impl Request<'_> {
             ranges: size.is_some(),
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_host;
+
+    #[test]
+    fn proxy_exceptions_match_domains_and_ip_literals_separately() {
+        let rules = " .EXAMPLE.org, 127.0.0.1, 192.0.2.0/24, ::1 ";
+        for host in [
+            "example.org",
+            "a.example.org",
+            "127.0.0.1",
+            "192.0.2.4",
+            "::1",
+        ] {
+            assert!(direct_host(host, rules));
+        }
+        for host in ["otherexample.org", "a.127.0.0.1", "192.0.3.4", "::2"] {
+            assert!(!direct_host(host, rules));
+        }
     }
 }
