@@ -91,7 +91,7 @@ jobs:
         run: |
           ln -s varno aria2c
           tar czf "varno-$ARCH.tar.gz" varno aria2c README.md docs/benchmarks.svg COPYING AUTHORS
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ env.ARCH }}
           path: varno-${{ env.ARCH }}.tar.gz
@@ -164,7 +164,7 @@ jobs:
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
         with:
           subject-path: dist/*
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: verified-release
           path: dist/*

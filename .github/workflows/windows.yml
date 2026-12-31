@@ -59,7 +59,7 @@ jobs:
           fi
           ${{ matrix.cpu }}-w64-mingw32-objdump -p aria2c.exe | grep 'DLL Name'
           zip -9 "$package-windows-${{ matrix.arch }}.zip" *.exe README.md docs/benchmarks.svg COPYING AUTHORS
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-${{ matrix.arch }}
           path: '*-windows-${{ matrix.arch }}.zip'
